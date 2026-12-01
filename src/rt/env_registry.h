@@ -31,6 +31,7 @@
     X("NK_ANDROID_APP_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the folder the app unpacked its bundled files to; host startup makes it the working directory.") \
     X("NK_ANDROID_DATA_DIR", "path", "unset (set by the Android activity)", "core/nk_platform_posix.c", "Android only: the app's private files folder, under which the per-user settings, data, saves, cache and logs are laid out.") \
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
+    X("NK_CODED_ARMS_IMAGE_SHA256", "string", "unset: title hooks off", "driver.c", "Lowercase SHA-256 of the local relocated Coded Arms USA 1.01 image.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \
     X("PATH", "system", "set by the host", "videorec.c", "Searched, absolute entries only, for the FFmpeg executable a recording encodes with.") \
@@ -228,9 +229,9 @@
     X("SR_PSMF_SELFTEST_DEBUG", "flag-presence", "off", "psmf_producer_selftest.c", "Makes the PSMF producer self-test print extra statistics lines to stderr.") \
     X("SR_QUIET", "flag-nonzero", "off", "driver.c", "When nonzero, redirects stdout and stderr to the null device.") \
     X("SR_REAL_MODULE_START", "string", "unset (module_start runs for libfont only)", "hle_kernel_module.c,hle_thread_selftest.c", "1 lets module_start run for any module, 0 for none; other values are ignored with a warning.") \
-    X("SR_RECORD", "path", "unset (no recording)", "cheats.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
+    X("SR_RECORD", "path", "unset (no recording)", "cheats.c,driver.c,gpu_sdl3vk/sdl3vk.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_REDUCE_MOTION", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's Reduce motion choice for the overlay, falling back to the platform preference.") \
-    X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \
+    X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,driver.c,gpu_sdl3vk/sdl3vk.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \
     X("SR_REPLAY_CHECKPOINTS", "path", "unset (no checkpoints)", "replay_checkpoint.c", "Writes digests of the threads, scheduler, VRAM and RAM every N vblanks to this file; tools/nkstate.py ckpt-diff names where two runs split.") \
     X("SR_REPLAY_CHECKPOINT_EVERY", "number", "60", "replay_checkpoint.c", "Vblanks between checkpoints for SR_REPLAY_CHECKPOINTS and SR_RECORD, 1..100000; another value stops the run.") \
     X("SR_RESOLUTION_SCALE", "number", "1", "gpu_sdl3vk/ge_gpu.c", "Internal render scale for the Vulkan GE backend; SR_GPU_SCALE is read first as the other spelling.") \

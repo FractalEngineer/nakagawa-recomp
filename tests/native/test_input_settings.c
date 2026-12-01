@@ -1770,6 +1770,37 @@ static void test_coded_arms_menu_preset(void) {
                                       diag, sizeof(diag)) == NK_OK);
     const NkInputProfile *profile = nk_input_profile_file_resolve(&file, "ULUS10019", diag, sizeof(diag));
     assert(profile);
+    assert(!profile->aim.mouse && !profile->aim.coded_arms_mouse && !profile->aim.coded_arms_widen_fov &&
+           !profile->aim.coded_arms_reduce_recoil && !profile->aim.coded_arms_weapon_keys &&
+           !profile->aim.coded_arms_disable_lock_on);
+    assert(profile->aim.coded_arms_recoil_reduction == 100);
+
+    /* Each option survives a file handoff without activating the others. */
+    char path[NK_MAX_PATH];
+    const int path_len = snprintf(path, sizeof(path), "%s%ccoded-arms-profile.json",
+                                  native_test_get_root(), nk_platform_path_separator());
+    assert(path_len > 0 && (size_t)path_len < sizeof(path));
+    NkInputProfile saved = *profile;
+    NkInputProfile loaded = *profile;
+    bool *const settings[] = {
+        &saved.aim.coded_arms_mouse, &saved.aim.coded_arms_widen_fov,
+        &saved.aim.coded_arms_reduce_recoil, &saved.aim.coded_arms_weapon_keys,
+        &saved.aim.coded_arms_disable_lock_on,
+    };
+    const bool *const persisted[] = {
+        &loaded.aim.coded_arms_mouse, &loaded.aim.coded_arms_widen_fov,
+        &loaded.aim.coded_arms_reduce_recoil, &loaded.aim.coded_arms_weapon_keys,
+        &loaded.aim.coded_arms_disable_lock_on,
+    };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
+        *settings[i] = true;
+        assert(nk_input_profile_save(&saved, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_load(&loaded, path, diag, sizeof(diag)) == NK_OK);
+        assert(!loaded.aim.mouse);
+        for (size_t j = 0; j < sizeof(persisted) / sizeof(persisted[0]); ++j)
+            assert(*persisted[j] == (i == j));
+        *settings[i] = false;
+    }
     static const struct {
         const char *key;
         uint32_t buttons;
