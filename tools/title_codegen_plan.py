@@ -2892,6 +2892,16 @@ def build_package(
             "required_local_assets": required_assets,
             "build_report": "build-report.json",
         }
+        if code_hook_package_path is not None:
+            import enhancement_package
+
+            hook_package = enhancement_package.load_and_validate_package(code_hook_package_path)
+            if hook_package.get("status") == "experimental":
+                declaration_name = "experimental-package.json"
+                (build_workspace / declaration_name).write_text(
+                    canonical_json(hook_package), encoding="utf-8", newline="\n"
+                )
+                package["experimental_package"] = declaration_name
         build_workspace.mkdir(parents=True, exist_ok=True)
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input

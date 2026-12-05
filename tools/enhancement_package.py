@@ -205,6 +205,8 @@ ROOT_KEYS = frozenset({
     "experimental_reason",
     "guest_addresses",
     "frame_input_writes",
+    "guest_symbols",
+    "guest_values",
     "version",
     "category",
     "target_title_id",
@@ -474,12 +476,14 @@ def load_package(path: Path | str, *, reject_duplicate_keys: bool = False) -> di
 def load_and_validate_package(path: Path | str) -> dict[str, Any]:
     """Load and validate a package for the existing package builder."""
     validated = validate_package(load_package(path))
-    _require_runtime_support(validated)
     return validated
 
 
 def _require_runtime_support(data: Mapping[str, Any]) -> None:
-    if data.get("status") == "experimental":
+    # An Experimental guest-access package declares the addresses and host-driven
+    # writes it needs. The remaining Experimental categories have no runtime path.
+    if (data.get("status") == "experimental"
+            and data.get("category") not in EXPERIMENTAL_MEMORY_CATEGORIES):
         fail("status", f"Experimental package {data['id']!r} has no runtime support")
 
 
@@ -503,6 +507,7 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
              "guest_memory_code_hook or camera_projection_override")
 
     declared: set[tuple[str, str]] = set()
+    declared_addresses: set[int] = set()
     for field, access_modes in (("guest_addresses", ("read", "write")), ("frame_input_writes", ("write",))):
         if field not in data:
             continue
@@ -534,6 +539,37 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
             if (address, access) in declared:
                 fail(f"{path}.address", f"duplicate {access} declaration for {address}")
             declared.add((address, access))
+            declared_addresses.add(start)
+
+    symbols = data.get("guest_symbols")
+    if symbols is not None:
+        if not isinstance(symbols, dict) or not symbols:
+            fail("guest_symbols", "expected a non-empty object of symbolic guest address names")
+        if data["category"] != "guest_memory_code_hook":
+            fail("guest_symbols", "guest_symbols are available only to guest_memory_code_hook")
+        for name, address in symbols.items():
+            check_not_address_literal(name, f"guest_symbols.{name}", "guest symbol")
+            if not SYMBOL_RE.fullmatch(name):
+                fail(f"guest_symbols.{name}", "guest symbol name does not match the required pattern")
+            if not isinstance(address, str) or not GUEST_ADDRESS_RE.fullmatch(address):
+                fail(f"guest_symbols.{name}",
+                     "expected a 32-bit guest address as 0x and eight lowercase hex digits")
+            if int(address, 16) not in declared_addresses:
+                fail(f"guest_symbols.{name}",
+                     "the address is not declared in guest_addresses or frame_input_writes")
+
+    values = data.get("guest_values")
+    if values is not None:
+        if not isinstance(values, dict) or not values:
+            fail("guest_values", "expected a non-empty object of symbolic integer values")
+        if data["category"] != "guest_memory_code_hook":
+            fail("guest_values", "guest_values are available only to guest_memory_code_hook")
+        for name, value in values.items():
+            check_not_address_literal(name, f"guest_values.{name}", "guest value")
+            if not SYMBOL_RE.fullmatch(name):
+                fail(f"guest_values.{name}", "guest value name does not match the required pattern")
+            if not _is_int(value) or value < 0 or value > 0xFFFFFFFF:
+                fail(f"guest_values.{name}", "expected an unsigned 32-bit integer")
 
 
 def _check_instruction_location(obj: Mapping[str, Any], path: str, role: str) -> None:
@@ -730,11 +766,18 @@ def validate_package(data: Any) -> dict[str, Any]:
 
     # The executable pin alone does not imply a symbolic AOT package in the Experimental lane.
     present_timing_keys = set(data) & (TIMING_PACKAGE_KEYS | OPTIONAL_TIMING_PACKAGE_KEYS)
+    code_hook = category == "guest_memory_code_hook"
+    if experimental and data["category"] in EXPERIMENTAL_MEMORY_CATEGORIES:
+        require_sites = (code_hook
+                         and bool({"sites", "data_sites", "ace_parts"} & data.keys()))
+        if not require_sites:
+            if not data.get("hooks"):
+                fail("hooks", "Experimental guest-access packages need at least one activation hook")
+            return data
     if experimental and present_timing_keys == {"executable_sha256"}:
         return data
 
     # Validate timing / frame-rate rescale fields (fail-closed consistency)
-    code_hook = category == "guest_memory_code_hook"
     if present_timing_keys:
         if category != "timing_frame_presentation" and not code_hook:
             fail(
@@ -4241,6 +4284,10 @@ def verify_and_resolve_sites(
             f"{expected_exe_sha}, executable has {actual_exe_sha}",
         )
     _require_runtime_support(validated)
+    # A symbolic-name-only declaration is a guest-access profile: its names live in
+    # the guest-address records and it has no instruction site to verify.
+    if "sites" not in validated:
+        return {}
 
     known_set = set(int(a) for a in known_functions)
     resolved_by_addr: dict[int, dict[str, Any]] = {}

@@ -492,10 +492,30 @@ class TestEnhancementPackageSchema(unittest.TestCase):
                           capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(": OK", result.stdout)
-            with self.assertRaisesRegex(EnhancementPackageError, r"^status: Experimental package .* no runtime"):
-                enhancement_package.load_and_validate_package(path)
+            self.assertEqual(enhancement_package.load_and_validate_package(path), package)
         with self.assertRaisesRegex(EnhancementPackageError, r"^published_package:.*Experimental status"):
             validate_package(dict(package, published_package=1))
+
+    def test_experimental_guest_symbols_name_declared_addresses(self) -> None:
+        package = self._experimental_package()
+        package["guest_symbols"] = {
+            "camera_pointer": package["guest_addresses"][0]["address"],
+            "camera_yaw": package["frame_input_writes"][0]["address"],
+        }
+        package["guest_values"] = {"gameplay_state": 0x4120}
+        self.assertEqual(validate_package(package), package)
+
+        undeclared = copy.deepcopy(package)
+        undeclared["guest_symbols"]["other"] = "0x08802000"
+        with self.assertRaisesRegex(EnhancementPackageError,
+                                    r"^guest_symbols\.other:.*not declared"):
+            validate_package(undeclared)
+
+        camera = copy.deepcopy(package)
+        camera["category"] = "camera_projection_override"
+        with self.assertRaisesRegex(EnhancementPackageError,
+                                    r"^guest_symbols:.*guest_memory_code_hook"):
+            validate_package(camera)
 
     def test_experimental_reason_is_required(self) -> None:
         package = self._experimental_package()
@@ -527,11 +547,13 @@ class TestEnhancementPackageSchema(unittest.TestCase):
 
         for digest, refusal in (
             ("b" * 64, r"^executable_sha256: Executable SHA-256 mismatch"),
-            (package["executable_sha256"], r"^status: Experimental package .* has no runtime support"),
         ):
             with self.subTest(digest=digest), self.assertRaisesRegex(EnhancementPackageError, refusal):
                 verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr={},
                                          read_words_fn=unexpected_read)
+        self.assertEqual(verify_and_resolve_sites(
+            package, executable_sha256=package["executable_sha256"], symbol_to_addr={},
+            read_words_fn=unexpected_read), {})
 
     def test_experimental_with_sites_cannot_resolve_as_an_aot_package(self) -> None:
         word = _jal(0x08802000)
@@ -553,10 +575,9 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         digest = package["executable_sha256"]
         self.assertIn(site, verify_and_resolve_sites(stock, executable_sha256=digest,
                                                    symbol_to_addr=symbols, read_words_fn=read_words))
-        with self.assertRaisesRegex(EnhancementPackageError,
-                                    r"^status: Experimental package .* has no runtime support"):
-            verify_and_resolve_sites(package, executable_sha256=digest, symbol_to_addr=symbols,
-                                     read_words_fn=read_words)
+        self.assertEqual(verify_and_resolve_sites(
+            package, executable_sha256=digest, symbol_to_addr=symbols,
+            read_words_fn=read_words)[site]["id"], "camera_clip")
 
     def test_experimental_write_requires_a_declared_write_address(self) -> None:
         for address in ("0x08801002", "0x08801004"):
@@ -651,7 +672,8 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         5.2), and the version 2 part none of them (section 9.11)."""
         ep = enhancement_package
         aid = schema_aid(1)
-        lane_keys = {"status", "experimental_reason", "guest_addresses", "frame_input_writes"}
+        lane_keys = {"status", "experimental_reason", "guest_addresses", "frame_input_writes",
+                     "guest_symbols", "guest_values"}
         self.assertLessEqual(lane_keys, set(aid["properties"]))
         self.assertFalse(lane_keys & set(schema_aid(2)["properties"]))
         self.assertEqual(aid["properties"]["status"]["const"], "experimental")
@@ -3655,10 +3677,12 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         self.assertEqual(self._stacked(None, None), (None, None, self.root / "packages" / self.DISC))
 
     def test_ace_cull_finds_the_lowercase_culling_package(self) -> None:
-        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "--ace-cull requires a culling package"):
+        with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "--ace-cull requires an Ace package"):
             self._select_hook(ace_cull=True)
         own = self._hook_pkg(f"enhancements/{self.DISC.lower()}-cull.json")
         self.assertEqual(self._select_hook(ace_cull=True), own.resolve())
+        ace = self._hook_pkg(f"enhancements/{self.DISC.lower()}-ace.json")
+        self.assertEqual(self._select_hook(ace_cull=True), ace.resolve())
 
     def test_a_code_hook_package_beside_a_timing_package_builds_their_joint_directory(self) -> None:
         timing, hook = self._write_pkg("pkg.json"), self._hook_pkg("hook.json")
@@ -6417,7 +6441,10 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         begins with the word Experimental and the last package version it names is the shipped
         package's, so a new version must update what the entry says was measured and which limits are
         known, in the same change. A shipped package with neither a release nor such an entry fails."""
-        described = {"ucus98744-60hz.json": "#### 9.10.2."}
+        described = {
+            "ucus98744-60hz.json": "#### 9.10.2.",
+            "ulus10019-ace.json": "#### 9.10.3.",
+        }
         shipped = sorted((ROOT / "assets" / "enhancements").glob("*.json"))
         self.assertTrue(shipped)
         for path in shipped:
