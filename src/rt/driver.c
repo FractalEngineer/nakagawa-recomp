@@ -52,6 +52,7 @@
 #ifdef SR_SDL3VK
 static bool s_coded_arms_compiled;
 static bool s_coded_arms_verified;
+static void coded_arms_widen_projection(float proj[16]);
 #endif
 
 void sr_coded_arms_register(void) {
@@ -61,12 +62,6 @@ void sr_coded_arms_register(void) {
 }
 
 #ifdef SR_SDL3VK
-static void coded_arms_widen_projection(float proj[16]) {
-    const NkAimConfig *cfg = coded_arms_config();
-    if (cfg && cfg->coded_arms_widen_fov && ca_active_camera())
-        ca_widen_projection(proj, cfg->coded_arms_fov);
-}
-
 static void driver_coded_arms_verify_image(const uint8_t *image, size_t size,
                                       uint32_t base, uint32_t entry) {
     /* An inherited fingerprint does not opt an Authentic session in.
@@ -102,6 +97,12 @@ static void driver_coded_arms_verify_image(const uint8_t *image, size_t size,
 
 static const NkAimConfig *coded_arms_config(void) {
     return s_coded_arms_verified && g_ace_on ? &sdl3vk_get_input_profile()->aim : NULL;
+}
+
+static void coded_arms_widen_projection(float proj[16]) {
+    const NkAimConfig *cfg = coded_arms_config();
+    if (cfg && cfg->coded_arms_widen_fov && ca_active_camera())
+        ca_widen_projection(proj, cfg->coded_arms_fov);
 }
 
 static uint32_t coded_arms_weapon_camera(void) {
