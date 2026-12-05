@@ -87,20 +87,31 @@ static inline uint32_t ca_active_camera(void) {
     return camera;
 }
 
-/* The title passes the vertical angle in radians to its own lens setter.
- * Scale the half-angle tangent so zoom steps keep their magnification ratio. */
+/* The title passes its own vertical angle in radians to the lens setter.
+ * Leave that value alone: the title also derives culling and model placement
+ * from it. The FOV enhancement changes only the projection GE draws with. */
 static const float ca_stock_fov = 0.95993109f; /* 55 degrees vertical */
 
-static inline float ca_fov_projection_x(unsigned horizontal) {
-    return 1.0f / tanf(horizontal * 0.00872664626f); /* half the angle, in radians */
+static inline float ca_tan_half_fov(unsigned degrees) {
+    return tanf(degrees * 0.00872664626f);
 }
 
-static inline uint32_t ca_widen_fov(uint32_t bits, unsigned horizontal) {
-    const float fov = ca_float(bits);
-    if (!(fov > 0.0f && fov <= ca_stock_fov)) return bits;
-    const float base = (272.0f / 480.0f) / ca_fov_projection_x(horizontal);
-    const float ratio = base / tanf(ca_stock_fov * 0.5f);
-    return ca_float_bits(2.0f * atanf(ratio * tanf(fov * 0.5f)));
+static inline float ca_stock_horizontal_tan(void) {
+    return tanf(ca_stock_fov * 0.5f) * (480.0f / 272.0f);
+}
+
+/* Match the selected horizontal view at the stock vertical angle without
+ * touching the title's lens. A column-major perspective matrix keeps the
+ * vertical output row and scales only the horizontal output row (elements 0,
+ * 4, 8 and 12), so culling built from the title's own lens stays put. */
+static inline void ca_widen_projection(float proj[16], unsigned horizontal) {
+    if (!proj || horizontal < 1u || horizontal >= 179u) return;
+    const float ratio = ca_stock_horizontal_tan() / ca_tan_half_fov(horizontal);
+    if (!(ratio < 1.0f && isfinite(ratio))) return;
+    proj[0] *= ratio;
+    proj[4] *= ratio;
+    proj[8] *= ratio;
+    proj[12] *= ratio;
 }
 
 static inline uint32_t ca_reduce_shot_spread(uint32_t bits, unsigned percent) {
@@ -118,7 +129,7 @@ static inline bool ca_apply_mouse_look(uint32_t camera, float x, float y, int se
     if (!isfinite(yaw) || !isfinite(pitch)) return false;
 
     const float zoom = ca_float(MEM_R32(CA_ZOOM));
-    const float base = fov ? ca_fov_projection_x(fov) : (272.0f / 480.0f) / tanf(ca_stock_fov * 0.5f);
+    const float base = 1.0f / (fov ? ca_tan_half_fov(fov) : ca_stock_horizontal_tan());
     const float zoom_scale = zoom >= base && zoom <= 128.0f ? base / zoom : 1.0f;
     const float gain = (float)sensitivity * zoom_scale / 60000.0f;
     const float pitch_limit = 1.30899694f;

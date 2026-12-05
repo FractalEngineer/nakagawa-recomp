@@ -4347,11 +4347,6 @@ def _plain_line(addr, w, trace_w, lle_cpu=None, delay_branch_pc=None, options=No
         saddr, ssize = None, 0
     if _UNVERIFIED_VFPU_COLLECTING[0] and (w >> 26) in _UNVERIFIED_VFPU_OPCODES:
         note_unverified_vfpu(addr, w)
-    # Coded Arms' world lens setter derives the render and culling parameters
-    # from f12. Change its input before both calculations.
-    if (ADDRESS_SPACE.coded_arms_hooks and addr == 0x088722a4 and not isinstance(w, RelocatedWord) and
-            (w >> 26, rs(w), rt(w), s16(w)) == (0x09, 29, 29, -16)):
-        eff = f"s->fi[12] = sr_coded_arms_world_fov(s->r[4], s->fi[12]); {eff}"
     if saddr is SELF_TRACED:
         return f"    sr_begin(s, {G(addr)}, 0x{trace_w:08x}u); {eff}"
     return f"    sr_begin(s, {G(addr)}, 0x{trace_w:08x}u); {eff} sr_end(s, {saddr if saddr else '0u'}, {ssize});"

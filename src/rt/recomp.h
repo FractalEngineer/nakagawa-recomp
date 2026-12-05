@@ -1643,7 +1643,6 @@ void sr_enhancement_update_begin(void);
 
 /* Coded Arms' title-specific AOT operand hooks. Only its verified AOT build registers them. */
 void sr_coded_arms_register(void);
-uint32_t sr_coded_arms_world_fov(uint32_t lens, uint32_t value);
 uint32_t sr_coded_arms_shot_spread(uint32_t player, uint32_t value);
 uint32_t sr_coded_arms_lock_on(uint32_t address, uint32_t mode);
 uint32_t sr_coded_arms_weapon_input(uint32_t player, uint32_t mode, uint32_t buttons);

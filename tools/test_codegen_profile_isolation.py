@@ -317,7 +317,7 @@ class CodedArmsFingerprintTests(unittest.TestCase):
             self.assertEqual(translate("mismatch", elf, f"--coded-arms-elf-sha256={wrong_digest}"), stock)
             matched = translate("match", elf, f"--coded-arms-elf-sha256={digest}")
             self.assertIn(b"sr_coded_arms_register();", b"".join(matched.values()))
-            self.assertIn(b"sr_coded_arms_world_fov(", b"".join(matched.values()))
+            self.assertNotIn(b"sr_coded_arms_world_fov(", b"".join(matched.values()))
 
             primary = root / "primary.elf"
             base = 0x08804000
@@ -326,7 +326,7 @@ class CodedArmsFingerprintTests(unittest.TestCase):
             extra = translate("extra", primary, f"--coded-arms-elf-sha256={primary_digest}",
                               f"--extra-elf={elf}@{address:x}")
             self.assertIn(b"sr_coded_arms_register();", b"".join(extra.values()))
-            self.assertNotIn(b"sr_coded_arms_world_fov(", b"".join(extra.values()))
+            self.assertNotIn(b"sr_coded_arms_widen_projection(", b"".join(extra.values()))
 
 
 def _split_functions(text: str) -> dict[str, str]:

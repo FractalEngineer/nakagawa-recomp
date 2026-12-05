@@ -279,7 +279,7 @@ typedef enum {
 #define NK_AIM_SENSITIVITY_DEFAULT 100 /* percent */
 #define NK_AIM_SMOOTHING_MAX 95        /* percent of the last poll's movement kept */
 #define NK_AIM_FULL_DEFLECTION_COUNTS 16
-#define NK_CA_FOV_MIN 80
+#define NK_CA_FOV_MIN 85      /* horizontal degrees; 85 is the stock 4:3 view */
 #define NK_CA_FOV_MAX 120
 #define NK_CA_FOV_DEFAULT 100
 #define NK_CA_RECOIL_DEFAULT 100
