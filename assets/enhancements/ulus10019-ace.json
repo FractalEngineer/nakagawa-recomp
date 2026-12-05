@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "id": "coded-arms.input.ace",
+  "display_name": "Coded Arms native input and camera (Experimental)",
+  "version": "0.1.0",
+  "category": "guest_memory_code_hook",
+  "target_title_id": "experimental-ulus10019",
+  "game_version": "1.01",
+  "executable_sha256": "3b26c528d9c5171afa3bbf3a8508cc84bd97b4891cd944c8f72a21f02e80ec9e",
+  "status": "experimental",
+  "experimental_reason": "Native aiming and the title controls write guest camera and inventory state from host input before the symbolic code-hook transform lane can express them.",
+  "capabilities": [
+    "native_aiming",
+    "native_weapon_select",
+    "menu_shortcuts",
+    "projection_fov"
+  ],
+  "hooks": [
+    {
+      "symbol": "coded_arms_camera",
+      "type": "notify"
+    }
+  ],
+  "guest_symbols": {
+    "camera_state": "0x09bf0b88",
+    "camera_pointer": "0x09bc9074",
+    "gameplay_state": "0x08f0d908",
+    "local_lock_on": "0x09be32fc",
+    "world_view": "0x08a8ad50",
+    "zoom": "0x08a8add0"
+  },
+  "guest_values": {
+    "gameplay_active": 16672,
+    "gameplay_menu": 16256,
+    "inventory_idle": 0,
+    "inventory_ready": 2,
+    "menu_confirm_key": 101,
+    "menu_back_key": 113
+  },
+  "guest_addresses": [
+    {
+      "address": "0x09bc9074",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the active camera pointer"
+    },
+    {
+      "address": "0x08a8ad50",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the world view state"
+    },
+    {
+      "address": "0x08a8add0",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the current camera zoom"
+    },
+    {
+      "address": "0x09be32fc",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the live player control flags"
+    },
+    {
+      "address": "0x08f0d908",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the gameplay state"
+    },
+    {
+      "address": "0x09bf0b88",
+      "width": 4,
+      "access": "read",
+      "purpose": "Read the camera mode state"
+    }
+  ],
+  "frame_input_writes": [
+    {
+      "address": "0x09be32fc",
+      "width": 1,
+      "access": "write",
+      "purpose": "Clear lock-on for the local player"
+    },
+    {
+      "address": "0x09be32fd",
+      "width": 1,
+      "access": "write",
+      "purpose": "Clear lock-on for the local player"
+    }
+  ]
+}
