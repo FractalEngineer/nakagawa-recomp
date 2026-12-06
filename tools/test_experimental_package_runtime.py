@@ -50,6 +50,16 @@ class ExperimentalPackageRuntimeTests(unittest.TestCase):
                     "camera": "0x08801000",
                     "camera_write": "0x08801004",
                 },
+                "guest_fields": {
+                    "camera_target": {
+                        "base": "camera",
+                        "offset": 8,
+                        "width": 4,
+                        "access": "write",
+                        "purpose": "Write the synthetic camera target",
+                        "indirect": False,
+                    }
+                },
                 "guest_values": {"active": 1234},
             }
             package.write_text(json.dumps(document), encoding="utf-8")
@@ -73,6 +83,24 @@ int main(int argc, char **argv) {
     assert(nk_experimental_package_value(&package, "active", &value));
     assert(value == 1234u);
     assert(nk_experimental_package_access_ok(&package, 0x08801004u, 4u, true));
+    assert(!nk_experimental_package_access_ok(&package, 0x08802000u, 4u, true));
+    uint32_t width = 0;
+    assert(nk_experimental_package_field(&package, "camera_target", 0x08801000u,
+                                          &value, &width, true));
+    assert(value == 0x08801008u && width == 4u);
+    assert(nk_experimental_package_field_access_ok(&package, "camera_target",
+                                                   0x08801000u, 4u, true));
+    assert(!nk_experimental_package_field_access_ok(&package, "missing_field",
+                                                    0x08801000u, 4u, true));
+    assert(!nk_experimental_package_field_access_ok(&package, "camera_target",
+                                                    0x08801000u, 2u, true));
+    {
+        NkExperimentalPackage unloaded;
+        memset(&unloaded, 0, sizeof unloaded);
+        assert(!nk_experimental_package_access_ok(&unloaded, 0x08801004u, 4u, true));
+        assert(!nk_experimental_package_field(&unloaded, "camera_target", 0x08801000u,
+                                              &value, &width, true));
+    }
     image[0] = 1;
     assert(!nk_experimental_package_load(argv[1], 0, image, sizeof image, &package));
     puts("PASS: Experimental package declaration and exact-image check");

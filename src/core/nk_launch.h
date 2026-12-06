@@ -210,6 +210,7 @@ typedef struct {
     /* The Experimental package declaration the build carries, when it has one.
        The runtime reads it only for an Ace launch with the package's switch on. */
     char experimental_package_path[NK_MAX_PATH];
+    char experimental_package_pin[65];
     bool package_launch;
     /* The final validation's completion digest and runtime source record (#2998),
        saved after a package child starts. Empty until a package has spawned. */

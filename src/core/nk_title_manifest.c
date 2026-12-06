@@ -6223,6 +6223,9 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
+        snprintf(resolved_info.experimental_package_pin,
+                 sizeof(resolved_info.experimental_package_pin), "%s",
+                 input_exe_hash ? input_exe_hash : "");
         {
             const JsonNode *experimental = obj_get(package, "experimental_package");
             if (experimental) {

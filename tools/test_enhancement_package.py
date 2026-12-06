@@ -673,7 +673,7 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         ep = enhancement_package
         aid = schema_aid(1)
         lane_keys = {"status", "experimental_reason", "guest_addresses", "frame_input_writes",
-                     "guest_symbols", "guest_values"}
+                     "guest_symbols", "guest_fields", "guest_values"}
         self.assertLessEqual(lane_keys, set(aid["properties"]))
         self.assertFalse(lane_keys & set(schema_aid(2)["properties"]))
         self.assertEqual(aid["properties"]["status"]["const"], "experimental")
@@ -693,7 +693,8 @@ class TestEnhancementPackageSchema(unittest.TestCase):
         self.assertIs(lane[0]["then"]["properties"]["sites"]["items"]["properties"]["stock_values"], False)
         self.assertEqual(lane[0]["else"]["properties"], dict.fromkeys(lane_keys - {"status"}, False))
         memory = [rule for rule in aid["allOf"] if rule.get("if") == {
-            "anyOf": [{"required": ["guest_addresses"]}, {"required": ["frame_input_writes"]}]}]
+            "anyOf": [{"required": ["guest_addresses"]}, {"required": ["frame_input_writes"]},
+                      {"required": ["guest_fields"]}]}]
         self.assertEqual(len(memory), 1)
         self.assertEqual(set(memory[0]["then"]["properties"]["category"]["enum"]), ep.EXPERIMENTAL_MEMORY_CATEGORIES)
 
@@ -5362,6 +5363,78 @@ class TestClipXWiden(unittest.TestCase):
         timing_site["sites"][0].pop("clip_offsets")
         with self.assertRaises(EnhancementPackageError):
             validate_package(timing_site)
+
+
+class TestHostValueSite(unittest.TestCase):
+    """host_value wraps a verified integer or lwc1 load with a package-named
+    runtime handler. The handler sees the load's value and declared context."""
+
+    ENTRY = 0x1000
+
+    def _package(self, word: int, **site: Any) -> dict[str, Any]:
+        entry = {
+            "id": "SYNTH_HOST_VALUE",
+            "function": "synth_host_value",
+            "insn_offset": 0,
+            "stock_digest": compute_stock_words_digest([word]),
+            "transform": "host_value",
+            "handler": "aim_lock",
+        }
+        entry.update(site)
+        return {
+            "schema_version": 1,
+            "id": "synth.host.value",
+            "display_name": "Synthetic host value",
+            "version": "1.0.0",
+            "category": "guest_memory_code_hook",
+            "target_title_id": "synthetic-allegrex-v1",
+            "game_version": "1.00",
+            "executable_sha256": "a" * 64,
+            "capabilities": ["host_value"],
+            "sites": [entry],
+        }
+
+    def test_validation_accepts_an_integer_load_with_context(self) -> None:
+        pkg = self._package(0x82A30053, context_register="s5",
+                            aux_register="s4", aux_stack_offset=60)
+        self.assertEqual(validate_package(pkg), pkg)
+        pkg["sites"][0]["handler"] = "shot_spread"
+        pkg["sites"][0]["aux_register"] = "s3"
+        self.assertEqual(validate_package(pkg), pkg)
+
+    def test_validation_refuses_unknown_handler_and_context(self) -> None:
+        bad = self._package(0x82A30053, handler="unknown")
+        with self.assertRaisesRegex(EnhancementPackageError, r"host_value needs handler"):
+            validate_package(bad)
+        bad = self._package(0x82A30053, context_register="pc")
+        with self.assertRaisesRegex(EnhancementPackageError, r"context_register"):
+            validate_package(bad)
+        bad = self._package(0x82A30053, aux_register="s4")
+        with self.assertRaisesRegex(EnhancementPackageError, r"aux_stack_offset"):
+            validate_package(bad)
+
+    def test_plans_an_integer_load(self) -> None:
+        rewrite = plan_site_rewrite(
+            self._package(0x82A30053, context_register="s5",
+                          aux_register="s4", aux_stack_offset=60)["sites"][0],
+            0x82A30053,
+        )
+        self.assertEqual(rewrite, {
+            "kind": "host_value", "handler": "aim_lock", "rt": 3,
+            "float": False, "context": 21, "base": 21, "offset": 83,
+            "aux": 20, "aux_stack_offset": 60,
+        })
+
+    def test_plans_a_float_load(self) -> None:
+        rewrite = plan_site_rewrite(
+            self._package(0xC6210048, handler="shot_spread",
+                          context_register="s3")["sites"][0],
+            0xC6210048,
+        )
+        self.assertEqual(rewrite, {
+            "kind": "host_value", "handler": "shot_spread", "rt": 1,
+            "float": True, "context": 19, "base": 17, "offset": 72,
+        })
 
 
 class TestCodeHookBesideTiming(unittest.TestCase):

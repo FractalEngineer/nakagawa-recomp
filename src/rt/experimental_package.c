@@ -100,6 +100,51 @@ static bool read_symbols(NkExperimentalPackage *out, const NkJsonNode *map) {
     return true;
 }
 
+static bool read_fields(NkExperimentalPackage *out, const NkJsonNode *map) {
+    if (!nk_json_is_object(map)) return false;
+    for (size_t i = 0; i < map->u.obj.count; ++i) {
+        const char *name = map->u.obj.members[i].key;
+        const NkJsonNode *item = nk_json_obj_get(map, name);
+        const char *base = NULL, *access = NULL;
+        uint32_t offset = 0, width = 0;
+        bool indirect = false;
+        if (out->field_count >= NK_EXPERIMENTAL_VALUE_COUNT_MAX ||
+            !valid_symbol_name(name) || !nk_json_is_object(item) ||
+            !text_field(item, "base", &base) || !valid_symbol_name(base) ||
+            !nk_json_get_uint32(nk_json_obj_get(item, "offset"), &offset) ||
+            !nk_json_get_uint32(nk_json_obj_get(item, "width"), &width) ||
+            !text_field(item, "access", &access) ||
+            !nk_json_get_bool(nk_json_obj_get(item, "indirect"), &indirect) ||
+            (width != 1u && width != 2u && width != 4u) ||
+            (offset & (width - 1u)) != 0u ||
+            (strcmp(access, "read") != 0 && strcmp(access, "write") != 0)) {
+            return false;
+        }
+        NkExperimentalGuestField *field = &out->fields[out->field_count++];
+        snprintf(field->name, sizeof(field->name), "%s", name);
+        snprintf(field->base, sizeof(field->base), "%s", base);
+        field->offset = offset;
+        field->width = width;
+        field->writable = strcmp(access, "write") == 0;
+        field->indirect = indirect;
+    }
+    return true;
+}
+
+static bool read_capabilities(NkExperimentalPackage *out, const NkJsonNode *list) {
+    if (!nk_json_is_array(list)) return false;
+    for (size_t i = 0; i < nk_json_array_count(list); ++i) {
+        const char *name = nk_json_get_string(nk_json_array_get(list, i));
+        if (!name || !valid_symbol_name(name) ||
+            out->capability_count >= sizeof(out->capabilities) / sizeof(out->capabilities[0])) {
+            return false;
+        }
+        snprintf(out->capabilities[out->capability_count++],
+                 sizeof(out->capabilities[0]), "%s", name);
+    }
+    return true;
+}
+
 static bool read_values(NkExperimentalPackage *out, const NkJsonNode *map) {
     if (!nk_json_is_object(map)) return false;
     for (size_t i = 0; i < map->u.obj.count; ++i) {
@@ -117,13 +162,13 @@ static bool read_values(NkExperimentalPackage *out, const NkJsonNode *map) {
     return true;
 }
 
-bool nk_experimental_package_load(const char *path, uint32_t image_base,
-                                  const uint8_t *image, size_t image_size,
-                                  NkExperimentalPackage *out) {
+static bool load_declaration(const char *path, uint32_t image_base,
+                             const char *expected_digest,
+                             NkExperimentalPackage *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->why = "not loaded";
-    if (!path || !path[0] || !image || image_size == 0) return false;
+    if (!path || !path[0] || !expected_digest || strlen(expected_digest) != 64) return false;
     unsigned char *bytes = NULL;
     size_t size = 0;
     if (nk_read_file_bounded(path, NK_EXPERIMENTAL_DECLARATION_MAX, &bytes, &size) != NK_READ_FILE_OK) {
@@ -147,16 +192,7 @@ bool nk_experimental_package_load(const char *path, uint32_t image_base,
         nk_json_free(root);
         return false;
     }
-    uint8_t hash[32];
-    sr_vfpu_sha256(image, image_size, hash);
-    static const char hex[] = "0123456789abcdef";
-    char actual[65];
-    for (size_t i = 0; i < sizeof(hash); ++i) {
-        actual[i * 2] = hex[hash[i] >> 4];
-        actual[i * 2 + 1] = hex[hash[i] & 15u];
-    }
-    actual[64] = '\0';
-    if (strcmp(actual, digest) != 0) {
+    if (strcmp(expected_digest, digest) != 0) {
         out->why = "the declaration names another executable";
         nk_json_free(root);
         return false;
@@ -164,11 +200,15 @@ bool nk_experimental_package_load(const char *path, uint32_t image_base,
     const NkJsonNode *addresses = nk_json_obj_get(root, "guest_addresses");
     const NkJsonNode *writes = nk_json_obj_get(root, "frame_input_writes");
     const NkJsonNode *symbols = nk_json_obj_get(root, "guest_symbols");
+    const NkJsonNode *fields = nk_json_obj_get(root, "guest_fields");
     const NkJsonNode *values = nk_json_obj_get(root, "guest_values");
+    const NkJsonNode *capabilities = nk_json_obj_get(root, "capabilities");
     if ((addresses && !read_access_list(out, addresses, false)) ||
         (writes && !read_access_list(out, writes, true)) ||
         (symbols && !read_symbols(out, symbols)) ||
+        (fields && !read_fields(out, fields)) ||
         (values && !read_values(out, values)) ||
+        !read_capabilities(out, capabilities) ||
         out->access_count == 0 || out->symbol_count == 0) {
         out->why = "the declaration has malformed guest access or symbol data";
         nk_json_free(root);
@@ -191,9 +231,31 @@ bool nk_experimental_package_load(const char *path, uint32_t image_base,
     (void)image_base;
     out->loaded = true;
     out->why = "";
-    snprintf(out->digest, sizeof(out->digest), "%s", actual);
+    snprintf(out->digest, sizeof(out->digest), "%s", digest);
     nk_json_free(root);
     return true;
+}
+
+bool nk_experimental_package_load(const char *path, uint32_t image_base,
+                                  const uint8_t *image, size_t image_size,
+                                  NkExperimentalPackage *out) {
+    if (!image || image_size == 0) return false;
+    uint8_t hash[32];
+    sr_vfpu_sha256(image, image_size, hash);
+    static const char hex[] = "0123456789abcdef";
+    char actual[65];
+    for (size_t i = 0; i < sizeof(hash); ++i) {
+        actual[i * 2] = hex[hash[i] >> 4];
+        actual[i * 2 + 1] = hex[hash[i] & 15u];
+    }
+    actual[64] = '\0';
+    return load_declaration(path, image_base, actual, out);
+}
+
+bool nk_experimental_package_load_pin_digest(const char *path, uint32_t image_base,
+                                             const char *expected_digest,
+                                             NkExperimentalPackage *out) {
+    return load_declaration(path, image_base, expected_digest, out);
 }
 
 bool nk_experimental_package_symbol(const NkExperimentalPackage *pkg, const char *name,
@@ -207,7 +269,6 @@ bool nk_experimental_package_symbol(const NkExperimentalPackage *pkg, const char
     }
     return false;
 }
-
 bool nk_experimental_package_value(const NkExperimentalPackage *pkg, const char *name,
                                    uint32_t *out_value) {
     if (!pkg || !pkg->loaded || !name || !out_value) return false;
@@ -220,6 +281,72 @@ bool nk_experimental_package_value(const NkExperimentalPackage *pkg, const char 
     return false;
 }
 
+bool nk_experimental_package_field(const NkExperimentalPackage *pkg, const char *name,
+                                   uint32_t object, uint32_t *out_address,
+                                   uint32_t *out_width, bool write) {
+    if (!pkg || !pkg->loaded || !name || !out_address || !out_width) return false;
+    for (uint32_t i = 0; i < pkg->field_count; ++i) {
+        const NkExperimentalGuestField *field = &pkg->fields[i];
+        if (strcmp(field->name, name) != 0 || (write && !field->writable))
+            continue;
+        uint32_t base = 0;
+        if (!nk_experimental_package_symbol(pkg, field->base, &base) ||
+            base > UINT32_MAX - field->offset)
+            continue;
+        if (field->indirect) {
+            if (!object || (object & 3u) || object > UINT32_MAX - field->offset)
+                continue;
+            base = object;
+        }
+        *out_address = base + field->offset;
+        *out_width = field->width;
+        return true;
+    }
+    return false;
+}
+
+bool nk_experimental_package_field_base(const NkExperimentalPackage *pkg, const char *name,
+                                        const char **out_base, bool *out_indirect) {
+    if (!pkg || !pkg->loaded || !name || !out_base || !out_indirect) return false;
+    for (uint32_t i = 0; i < pkg->field_count; ++i) {
+        const NkExperimentalGuestField *field = &pkg->fields[i];
+        if (strcmp(field->name, name) != 0) continue;
+        *out_base = field->base;
+        *out_indirect = field->indirect;
+        return true;
+    }
+    return false;
+}
+
+bool nk_experimental_package_field_access_ok(const NkExperimentalPackage *pkg,
+                                             const char *name, uint32_t object,
+                                             uint32_t width, bool write) {
+    if (!pkg || !pkg->loaded || !name) return false;
+    for (uint32_t i = 0; i < pkg->field_count; ++i) {
+        const NkExperimentalGuestField *field = &pkg->fields[i];
+        if (strcmp(field->name, name) != 0 || field->width != width ||
+            (write && !field->writable))
+            continue;
+        uint32_t base = 0;
+        if (!nk_experimental_package_symbol(pkg, field->base, &base)) continue;
+        if (field->indirect) {
+            if (!object || (object & 3u) || object > UINT32_MAX - field->offset)
+                continue;
+            return object + field->offset <= UINT32_MAX;
+        }
+        if (base > UINT32_MAX - field->offset) continue;
+        return base + field->offset <= UINT32_MAX;
+    }
+    return false;
+}
+
+bool nk_experimental_package_capability(const NkExperimentalPackage *pkg, const char *name) {
+    if (!pkg || !pkg->loaded || !name) return false;
+    for (uint32_t i = 0; i < pkg->capability_count; ++i)
+        if (strcmp(pkg->capabilities[i], name) == 0) return true;
+    return false;
+}
+
 bool nk_experimental_package_access_ok(const NkExperimentalPackage *pkg,
                                        uint32_t address, uint32_t width, bool write) {
     if (!pkg || !pkg->loaded) return false;
@@ -228,6 +355,16 @@ bool nk_experimental_package_access_ok(const NkExperimentalPackage *pkg,
         if (access->address == address && access->width == width &&
             (!write || access->writable))
             return true;
+    }
+    for (uint32_t i = 0; i < pkg->field_count; ++i) {
+        const NkExperimentalGuestField *field = &pkg->fields[i];
+        uint32_t base = 0;
+        if (field->width != width || (write && !field->writable) ||
+            !nk_experimental_package_symbol(pkg, field->base, &base) ||
+            base > UINT32_MAX - field->offset)
+            continue;
+        if (field->indirect) continue;
+        if (base + field->offset == address) return true;
     }
     return false;
 }

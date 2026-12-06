@@ -463,6 +463,20 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         r = rw["reg"]
         enh = (f"{{ float _nk_keep = s->f[{r}]; s->f[{r}] *= {rw['factor']!r}f; "
                f"{stock_line.strip()} s->f[{r}] = _nk_keep; }}")
+    elif kind == "host_value":
+        context = (f"s->r[{rw['context']}]" if "context" in rw else "0u")
+        aux = (f"MEM_R32(s->r[29] + {rw['aux_stack_offset']}u)"
+               if "aux" in rw else "0u")
+        address = (f"s->r[{rw['base']}] + {rw['offset']}u"
+                   if "base" in rw else f"MEM_R32(s->r[29] + {rw['aux_stack_offset']}u)")
+        if rw.get("float"):
+            enh = (f"s->fi[{rw['rt']}] = sr_driver_host_value("
+                   f"{c_string(rw['handler'])}, {address}, "
+                   f"s->fi[{rw['rt']}], {context}, {aux});")
+        else:
+            enh = (f"s->r[{rw['rt']}] = sr_driver_host_value("
+                   f"{c_string(rw['handler'])}, {address}, "
+                   f"s->r[{rw['rt']}], {context}, {aux});")
     else:
         raise ValueError(f"unknown enhancement rewrite kind {kind!r}")
     if "requires" in rw:
