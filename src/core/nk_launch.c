@@ -2219,16 +2219,16 @@ NkResult nk_launch_start(NkLaunchSession *session) {
     envp[env_count++] = env_ui_root;
     snprintf(env_experimental_package, sizeof(env_experimental_package),
              "SR_EXPERIMENTAL_PACKAGE=%s",
-             session->enhancement_package_id[0] && !session->enhancement_hook_only
+             session->enhancement_package_id[0]
                  ? session->experimental_package_path : "");
     envp[env_count++] = env_experimental_package;
     snprintf(env_experimental_package_pin, sizeof(env_experimental_package_pin),
              "SR_EXPERIMENTAL_PIN=%s",
-             session->enhancement_package_id[0] && !session->enhancement_hook_only
+             session->enhancement_package_id[0]
                  ? session->experimental_package_pin : "");
     envp[env_count++] = env_experimental_package_pin;
     snprintf(env_experimental_fov, sizeof(env_experimental_fov), "SR_EXPERIMENTAL_FOV=%s",
-             session->enhancement_package_id[0] && !session->enhancement_hook_only
+             session->enhancement_package_id[0]
                  ? "100" : "");
     envp[env_count++] = env_experimental_fov;
 

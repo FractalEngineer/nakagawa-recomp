@@ -3014,7 +3014,8 @@ def _select_code_hook_package(
                 f"Code-hook package rejected: {package_path} has no sites and is not an "
                 "Experimental guest-access package."
             )
-    if shipped and not enhancement_package_module.is_published_package(package):
+    if (shipped and package.get("status") != "experimental"
+            and not enhancement_package_module.is_published_package(package)):
         raise PackageBuildError(
             f"Code-hook package rejected: {package_path} is shipped with the source tree but is "
             "not in the published form (docs/ENHANCEMENT_CONTRACT.md section 5.1)."

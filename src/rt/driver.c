@@ -102,7 +102,9 @@ static bool experimental_package_field(const char *name, uint32_t base, uint32_t
     if (!nk_experimental_package_field(&s_experimental_package, name, object,
                                        &address, &declared_width, write) ||
         declared_width != width ||
-        !nk_experimental_package_field_access_ok(&s_experimental_package, name, object, width, write) ||
+        !nk_experimental_package_field_access_ok(&s_experimental_package, name, object, width, write))
+        return false;
+    if (!indirect &&
         !nk_experimental_package_access_ok(&s_experimental_package, address, width, write))
         return false;
     *out = address;
@@ -181,6 +183,20 @@ static bool experimental_menu_keys(void) {
            sdl3vk_get_input_profile()->aim.menu;
 }
 
+static bool experimental_menu_key_values(int *back, int *confirm) {
+    if (!experimental_package_capability("menu_shortcuts"))
+        return false;
+    uint32_t back_name = 0, confirm_name = 0;
+    if (!nk_experimental_package_value(&s_experimental_package, "menu_back_key", &back_name) ||
+        !nk_experimental_package_value(&s_experimental_package, "menu_confirm_key", &confirm_name))
+        return false;
+    if (back_name < 'a' || back_name > 'z' || confirm_name < 'a' || confirm_name > 'z')
+        return false;
+    *back = (int)back_name;
+    *confirm = (int)confirm_name;
+    return *back != NK_HOST_KEY_NONE && *confirm != NK_HOST_KEY_NONE;
+}
+
 uint32_t sr_driver_host_value(const char *handler, uint32_t address,
                               uint32_t value, uint32_t object, uint32_t aux) {
     (void)address;
@@ -199,8 +215,10 @@ uint32_t sr_driver_host_value(const char *handler, uint32_t address,
     if (strcmp(handler, "aim_lock") == 0)
         return cfg->disable_lock_on ? 0u : value;
     if (strcmp(handler, "weapon_request") == 0 ||
-        strcmp(handler, "weapon_commit") == 0)
-        return value;
+        strcmp(handler, "weapon_commit") == 0) {
+        if (!cfg->weapon_select || !experimental_package_capability("native_weapon_select"))
+            return value;
+    }
     return value;
 }
 
@@ -227,9 +245,11 @@ static void driver_load_experimental_package(uint32_t base) {
         s_experimental_ready = false;
         return;
     }
-    s_projection_override = getenv("SR_EXPERIMENTAL_FOV") &&
-                            atoi(getenv("SR_EXPERIMENTAL_FOV")) >= 85;
-    if (s_projection_override) s_projection_fov = (unsigned)atoi(getenv("SR_EXPERIMENTAL_FOV"));
+    const char *fov = getenv("SR_EXPERIMENTAL_FOV");
+    char *fov_end = NULL;
+    const long parsed = fov && fov[0] ? strtol(fov, &fov_end, 10) : 0;
+    s_projection_override = fov_end && *fov_end == '\0' && parsed >= 85 && parsed <= 120;
+    if (s_projection_override) s_projection_fov = (unsigned)parsed;
     if (!pin_digest || !pin_digest[0]) {
         s_experimental_package.why = "the package build has no decrypted executable pin";
         s_experimental_ready = false;
@@ -244,8 +264,21 @@ static void driver_load_experimental_package(uint32_t base) {
     }
     ge_set_projection_override(experimental_projection);
     sdl3vk_set_mouse_look_handler(experimental_camera, experimental_mouse_apply);
-    sdl3vk_set_menu_keys(nk_host_key_from_name("q"), nk_host_key_from_name("e"),
-                         experimental_menu_keys);
+    int back = NK_HOST_KEY_NONE, confirm = NK_HOST_KEY_NONE;
+    if (experimental_menu_key_values(&back, &confirm) &&
+        nk_host_key_name(back) && nk_host_key_name(confirm))
+        sdl3vk_set_menu_keys(back, confirm, experimental_menu_keys);
+}
+#endif
+
+#ifndef SR_SDL3VK
+uint32_t sr_driver_host_value(const char *handler, uint32_t address,
+                              uint32_t value, uint32_t object, uint32_t aux) {
+    (void)handler;
+    (void)address;
+    (void)object;
+    (void)aux;
+    return value;
 }
 #endif
 
@@ -849,7 +882,9 @@ int driver_main(int argc, char **argv) {
 int main(int argc, char **argv) {
 #endif
     uint32_t entry;
+#ifdef SR_SDL3VK
     uint32_t image_base = 0;
+#endif
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
@@ -990,12 +1025,15 @@ int main(int argc, char **argv) {
         base = SR_PHYS(base);
         uint8_t *img = read_program_file(argv[2], &len, &base);
 #endif
+#ifdef SR_SDL3VK
         image_base = base;
+#endif
         ref_trace = argv[5];
         out = argv[6];
 #ifndef SR_LITE_COMPACT_MEMORY
         if (len > 0xFFFFFFFFu || !sr_guest_span_writable(base, (uint32_t)len)) {
-            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%zx\n", base, (size_t)len);
+            fprintf(stderr, "image guest span invalid: base=0x%08x len=0x%llx\n",
+                    base, (unsigned long long)len);
             free(img);
             exit(2);
         }

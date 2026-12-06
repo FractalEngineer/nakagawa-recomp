@@ -1663,7 +1663,10 @@ _V2_SITE_ONLY_KEYS = frozenset({
     "intervals", "stock_intervals", "gate_phase", "split", "bound", "field_type", "order", "role", "unit",
     "rounding", "note",
 })
-V2_SITE_KEYS = ((SITE_KEYS - {"clip_register", "clip_offsets", "odd_phase_condition"})
+V2_SITE_KEYS = ((SITE_KEYS - {
+    "clip_register", "clip_offsets", "odd_phase_condition",
+    "handler", "context_register", "aux_register", "aux_stack_offset",
+})
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
 V2_DATA_SITE_KEYS = DATA_SITE_KEYS | _V2_DATA_SITE_ONLY_KEYS
@@ -5310,11 +5313,11 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
             "handler": site["handler"],
             "rt": rt,
             "float": float_load,
+            "base": rs,
+            "offset": simm16,
         }
         if "context_register" in site:
             rw["context"] = HOST_VALUE_REGISTERS[site["context_register"]]
-            rw["base"] = rs
-            rw["offset"] = simm16
         if "aux_register" in site:
             rw["aux"] = HOST_VALUE_REGISTERS[site["aux_register"]]
             rw["aux_stack_offset"] = int(site["aux_stack_offset"])

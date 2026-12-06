@@ -2195,7 +2195,8 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-    const bool weapon_input = s_native_mouse_target && native_mouse_target() != 0;
+    const bool weapon_input = s_native_mouse_target && native_mouse_target() != 0 &&
+                              sdl3vk_get_input_profile()->aim.weapon_select;
     if (s_native_mouse_target && !weapon_input) weapon_requests_reset();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {

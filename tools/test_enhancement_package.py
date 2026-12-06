@@ -3505,14 +3505,11 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         self.assertEqual({k: v for k, v in both.items() if not k.startswith("code_hook_")}, alone)
         self.assertEqual(both["code_hook_package_id"], "synth.widen.clip")
 
-    def test_planner_refuses_a_code_hook_package_without_an_enhancement_package(self) -> None:
+    def test_planner_uses_a_code_hook_package_as_the_build_package_when_it_is_alone(self) -> None:
         hook = self._write_pkg("hook.json", category="guest_memory_code_hook")
-        with self.assertRaises(self.plan.PackageRouteError) as ctx:
-            self.plan.build_package(
-                {}, manifest_path=self.root / "manifest.json", game_elf=self.root / "game.elf",
-                output_dir=self.root / "out", code_hook_package_path=hook)
-        self.assertEqual(ctx.exception.code, "PACKAGE_INVALID_ENHANCEMENT")
-        self.assertIn("beside an enhancement package", str(ctx.exception))
+        self.assertEqual(self.plan._normalize_package_roles(None, hook), (hook, None))
+        self.assertEqual(self.plan._normalize_package_roles(self._write_pkg("timing.json"), hook),
+                         (self.root / "timing.json", hook))
         with mock.patch.dict(os.environ, {"ENHANCEMENT_CODE_HOOK_PACKAGE": str(hook)}):
             with self.assertRaises(self.plan.PackageRouteError) as ctx:
                 self.plan.build_package(
@@ -5435,6 +5432,25 @@ class TestHostValueSite(unittest.TestCase):
             "kind": "host_value", "handler": "shot_spread", "rt": 1,
             "float": True, "context": 19, "base": 17, "offset": 72,
         })
+
+    def test_emits_the_stock_load_before_the_host_handler(self) -> None:
+        from codegen import _enhanced_line
+
+        for word, rewrite, stock in (
+            (0x82A30053, {
+                "kind": "host_value", "handler": "aim_lock", "rt": 3, "float": False,
+                "context": 21, "base": 21, "offset": 83,
+            }, "s->r[3] = ((uint32_t)(int32_t)(int8_t)MEM_R8(s->r[21] + 83));"),
+            (0xC6210048, {
+                "kind": "host_value", "handler": "shot_spread", "rt": 1, "float": True,
+                "context": 17, "base": 17, "offset": 72,
+            }, "s->fi[1] = MEM_R32(s->r[17] + 72);"),
+        ):
+            line = _enhanced_line(rewrite, f"    {stock}", None, "SYNTH_HOST_VALUE",
+                                  0x00001000)
+            self.assertEqual(line.count(stock), 2, line)
+            self.assertIn(f"{stock} s->r[3]" if not rewrite["float"]
+                          else f"{stock} s->fi[1]", line)
 
 
 class TestCodeHookBesideTiming(unittest.TestCase):

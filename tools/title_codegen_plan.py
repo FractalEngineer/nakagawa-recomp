@@ -2243,6 +2243,15 @@ def package_image_name(executable_name: str) -> str:
     return f"{Path(executable_name).stem}_image.bin"
 
 
+def _normalize_package_roles(
+    enhancement_package_path: Path | None, code_hook_package_path: Path | None
+) -> tuple[Path | None, Path | None]:
+    """A code-hook package on its own is the build's one package (contract section 9.9)."""
+    if enhancement_package_path is None and code_hook_package_path is not None:
+        return code_hook_package_path, None
+    return enhancement_package_path, code_hook_package_path
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
@@ -2299,12 +2308,9 @@ def build_package(
             f"the environment names an enhancement package ({ambient}); unset it and pass "
             "--enhancement-package instead",
         )
-    if code_hook_package_path is not None and enhancement_package_path is None:
-        raise PackageRouteError(
-            "PACKAGE_INVALID_ENHANCEMENT",
-            "a code-hook package is applied beside an enhancement package; on its own it is the "
-            "--enhancement-package",
-        )
+    enhancement_package_path, code_hook_package_path = _normalize_package_roles(
+        enhancement_package_path, code_hook_package_path
+    )
     try:
         normalized = title_manifest.validate_manifest(manifest)
     except ValueError as exc:
@@ -2892,14 +2898,14 @@ def build_package(
             "required_local_assets": required_assets,
             "build_report": "build-report.json",
         }
-        if code_hook_package_path is not None:
+        if enhancement_package_path is not None:
             import enhancement_package
 
-            hook_package = enhancement_package.load_and_validate_package(code_hook_package_path)
-            if hook_package.get("status") == "experimental":
+            runtime_package = enhancement_package.load_and_validate_package(enhancement_package_path)
+            if runtime_package.get("status") == "experimental":
                 declaration_name = "experimental-package.json"
                 (build_workspace / declaration_name).write_text(
-                    canonical_json(hook_package), encoding="utf-8", newline="\n"
+                    canonical_json(runtime_package), encoding="utf-8", newline="\n"
                 )
                 package["experimental_package"] = declaration_name
         build_workspace.mkdir(parents=True, exist_ok=True)

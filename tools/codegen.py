@@ -467,16 +467,27 @@ def _enhanced_line(rw: dict, stock_line: str, word_line: str | None, site_id: st
         context = (f"s->r[{rw['context']}]" if "context" in rw else "0u")
         aux = (f"MEM_R32(s->r[29] + {rw['aux_stack_offset']}u)"
                if "aux" in rw else "0u")
-        address = (f"s->r[{rw['base']}] + {rw['offset']}u"
-                   if "base" in rw else f"MEM_R32(s->r[29] + {rw['aux_stack_offset']}u)")
-        if rw.get("float"):
-            enh = (f"s->fi[{rw['rt']}] = sr_driver_host_value("
-                   f"{c_string(rw['handler'])}, {address}, "
-                   f"s->fi[{rw['rt']}], {context}, {aux});")
+        if "base" in rw:
+            address = f"s->r[{rw['base']}] + {rw['offset']}u"
+        elif "aux_stack_offset" in rw:
+            address = f"MEM_R32(s->r[29] + {rw['aux_stack_offset']}u)"
         else:
-            enh = (f"s->r[{rw['rt']}] = sr_driver_host_value("
+            raise ValueError("a host_value site has no guest address")
+        # The stock load is part of the guest program. The handler sees the value
+        # it actually loaded, so a site that is not active still gets the game's
+        # value, with lb/lh's sign extension intact.
+        loaded = stock_line.strip()
+        if not loaded:
+            raise ValueError("a host_value site has no stock load")
+        target = f"s->fi[{rw['rt']}]" if rw.get("float") else f"s->r[{rw['rt']}]"
+        if rw.get("float"):
+            enh = (f"{loaded} {target} = sr_driver_host_value("
                    f"{c_string(rw['handler'])}, {address}, "
-                   f"s->r[{rw['rt']}], {context}, {aux});")
+                   f"{target}, {context}, {aux});")
+        else:
+            enh = (f"{loaded} {target} = sr_driver_host_value("
+                   f"{c_string(rw['handler'])}, {address}, "
+                   f"{target}, {context}, {aux});")
     else:
         raise ValueError(f"unknown enhancement rewrite kind {kind!r}")
     if "requires" in rw:

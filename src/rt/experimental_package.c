@@ -332,10 +332,10 @@ bool nk_experimental_package_field_access_ok(const NkExperimentalPackage *pkg,
         if (field->indirect) {
             if (!object || (object & 3u) || object > UINT32_MAX - field->offset)
                 continue;
-            return object + field->offset <= UINT32_MAX;
+            return true;
         }
         if (base > UINT32_MAX - field->offset) continue;
-        return base + field->offset <= UINT32_MAX;
+        return true;
     }
     return false;
 }
@@ -358,13 +358,17 @@ bool nk_experimental_package_access_ok(const NkExperimentalPackage *pkg,
     }
     for (uint32_t i = 0; i < pkg->field_count; ++i) {
         const NkExperimentalGuestField *field = &pkg->fields[i];
+        if (field->width != width || (write && !field->writable)) continue;
+        if (field->indirect) {
+            /* A pointer-based field is declared by its symbolic base and offset;
+             * the caller's field_access_ok() check pins the resolved object. */
+            return true;
+        }
         uint32_t base = 0;
-        if (field->width != width || (write && !field->writable) ||
-            !nk_experimental_package_symbol(pkg, field->base, &base) ||
-            base > UINT32_MAX - field->offset)
-            continue;
-        if (field->indirect) continue;
-        if (base + field->offset == address) return true;
+        if (nk_experimental_package_symbol(pkg, field->base, &base) &&
+            base <= UINT32_MAX - field->offset &&
+            base + field->offset == address)
+            return true;
     }
     return false;
 }
