@@ -6634,7 +6634,7 @@ static void test_package_build_lifecycle(const char *self_executable) {
                 /* The member resolves inside the package's own root, and only when present:
                    a package without it is not refused as missing a required field. */
                 if (culls[c].hook_only) {
-                    char carried[NK_MAX_PATH];
+                    char carried[NK_MAX_PATH + 64];
                     snprintf(carried, sizeof(carried), "%s%cexperimental-package.json",
                              cull_info.package_root, sep);
                     if (strcmp(cull_info.experimental_package_path, carried) != 0) {
