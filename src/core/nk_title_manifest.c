@@ -4836,6 +4836,12 @@ static bool package_validate_contract(const JsonNode *package,
         "runtime", "executable", "cache", "generated_objects",
         "required_local_assets", "build_report", "experimental_package", NULL
     };
+    /* experimental_package is present only in a build made with an Experimental package. */
+    static const char * const root_required[] = {
+        "format", "schema_version", "title", "inputs", "title_input_identity",
+        "runtime", "executable", "cache", "generated_objects",
+        "required_local_assets", "build_report", NULL
+    };
     static const char * const title_keys[] = {
         "id", "display_name", "kind", "manifest_sha256", "protected_digest", NULL
     };
@@ -4864,7 +4870,7 @@ static bool package_validate_contract(const JsonNode *package,
                              error_size)) {
         return false;
     }
-    if (!package_check_object(package, "$", root_keys, root_keys, error, error_size)) return false;
+    if (!package_check_object(package, "$", root_keys, root_required, error, error_size)) return false;
     const JsonNode *package_schema = obj_get(package, "schema_version");
     bool package_v2 = package_number(package_schema, 2);
     bool package_v3 = package_number(package_schema, 3);

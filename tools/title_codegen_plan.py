@@ -2281,6 +2281,30 @@ def _normalize_package_roles(
     return enhancement_package_path, code_hook_package_path
 
 
+EXPERIMENTAL_DECLARATION_NAME = "experimental-package.json"
+
+
+def _record_experimental_declaration(
+    package: dict[str, Any], workspace: Path, enhancement_package_path: Path | None
+) -> None:
+    """Put an Experimental package's declaration beside package.json and name it there.
+
+    The file holds exactly the bytes whose SHA-256 codegen compiled into the generated startup
+    (``sr_experimental_package_expect``), so the runtime loads this declaration and no other.
+    A build without an Experimental package records nothing (contract section 5.2).
+    """
+    if enhancement_package_path is None:
+        return
+    import enhancement_package
+
+    declaration = enhancement_package.load_and_validate_package(enhancement_package_path)
+    if declaration.get("status") != "experimental":
+        return
+    (workspace / EXPERIMENTAL_DECLARATION_NAME).write_bytes(
+        enhancement_package.experimental_declaration_bytes(declaration))
+    package["experimental_package"] = EXPERIMENTAL_DECLARATION_NAME
+
+
 def build_package(
     manifest: dict[str, Any],
     *,
@@ -2939,18 +2963,8 @@ def build_package(
             "required_local_assets": required_assets,
             "build_report": "build-report.json",
         }
-        if enhancement_package_path is not None:
-            import enhancement_package
-
-            runtime_package = enhancement_package.load_and_validate_package(enhancement_package_path)
-            if runtime_package.get("status") == "experimental":
-                # The bytes whose SHA-256 codegen compiled into the generated startup.
-                declaration_name = "experimental-package.json"
-                (build_workspace / declaration_name).write_bytes(
-                    enhancement_package.experimental_declaration_bytes(runtime_package)
-                )
-                package["experimental_package"] = declaration_name
         build_workspace.mkdir(parents=True, exist_ok=True)
+        _record_experimental_declaration(package, build_workspace, enhancement_package_path)
         from package_notices import generate_package_notices
         # Notices live beside package.json (THIRD_PARTY_NOTICES/, RELINK.md); the local input
         # identity is package metadata and remains in the user's data root.

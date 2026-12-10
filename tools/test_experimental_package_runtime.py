@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
@@ -291,6 +293,51 @@ class ExperimentalPackageRuntimeTests(unittest.TestCase):
 
     def test_the_declaration_is_validated_by_the_python_validator(self) -> None:
         self.assertEqual(enhancement_package.validate_package(_declaration()), _declaration())
+
+    def test_the_package_build_carries_the_declaration_the_runtime_loads(self) -> None:
+        """The package build writes the bytes codegen hashed into the generated startup, so the
+        reader loads that file with the build's recorded digest; a build of any other package
+        records nothing."""
+        import title_codegen_plan
+
+        source = self.temp / "ace.json"
+        source.write_text(json.dumps(_declaration(), indent=2), encoding="utf-8")
+        workspace = self.temp / "package"
+        workspace.mkdir()
+        package: dict[str, Any] = {"format": "nakagawa-aot-package"}
+        title_codegen_plan._record_experimental_declaration(package, workspace, source)
+        self.assertEqual(package["experimental_package"], "experimental-package.json")
+        carried = workspace / "experimental-package.json"
+        expected = enhancement_package.experimental_declaration_bytes(
+            enhancement_package.load_and_validate_package(source))
+        self.assertEqual(carried.read_bytes(), expected)
+        exe = self._build(
+            '#include "experimental_package.h"\n#include <stdio.h>\n'
+            "int main(int argc, char **argv) {\n"
+            "    (void)argc;\n"
+            "    NkExperimentalPackage pkg;\n"
+            "    bool ok = nk_experimental_package_load(argv[1], argv[2], argv[3], true, &pkg);\n"
+            '    puts(ok ? "LOADED" : pkg.why);\n'
+            "    return ok ? 0 : 1;\n"
+            "}\n", "carried")
+        ran = subprocess.run([str(exe), str(carried), EXECUTABLE_SHA256,
+                              hashlib.sha256(expected).hexdigest()],
+                             cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertIn("LOADED", ran.stdout)
+
+        released = copy.deepcopy(_declaration())
+        del released["status"]
+        for label, path, loaded in (("no package", None, None),
+                                    ("a package without the Experimental status", source, released)):
+            with self.subTest(label), mock.patch.object(
+                    enhancement_package, "load_and_validate_package", return_value=loaded):
+                other = self.temp / f"other-{len(label)}"
+                other.mkdir()
+                plain: dict[str, Any] = {"format": "nakagawa-aot-package"}
+                title_codegen_plan._record_experimental_declaration(plain, other, path)
+                self.assertEqual(plain, {"format": "nakagawa-aot-package"})
+                self.assertEqual(list(other.iterdir()), [])
 
     def test_reader_and_guest_access_on_the_production_path(self) -> None:
         good, digest = self._write("good.json", _declaration())
