@@ -103,7 +103,7 @@
             "type": "string",
             "pattern": "^0x[0-9a-f]{8}$"
           },
-          "description": "Experimental only: symbolic names for addresses already declared in guest_addresses or frame_input_writes. The runtime uses the names; shared runtime code holds no title address."
+          "description": "Experimental only: symbolic names for addresses already declared in guest_addresses or frame_input_writes. The runtime uses the names; shared runtime code holds no title address. A direct guest field must itself be a declared access of its width and direction, and an indirect field's symbol a declared 4-byte read."
         },
         "guest_fields": {
           "type": "object",
@@ -357,25 +357,13 @@
               },
               "handler": {
                 "type": "string",
-                "enum": ["aim_lock", "shot_spread", "weapon_request", "weapon_commit"],
+                "enum": ["aim_lock", "shot_spread"],
                 "description": "host_value only: the package-named runtime handler that replaces the verified load's value."
               },
               "context_register": {
                 "type": "string",
                 "enum": ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"],
                 "description": "host_value only: a register whose value identifies the guest object."
-              },
-              "aux_register": {
-                "type": "string",
-                "enum": ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"],
-                "description": "host_value only: a register for an auxiliary request value."
-              },
-              "aux_stack_offset": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 65532,
-                "multipleOf": 4,
-                "description": "host_value only: the stack offset that supplies the auxiliary request value."
               },
               "operand": {
                 "type": "string",

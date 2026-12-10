@@ -5508,34 +5508,34 @@ class TestHostValueSite(unittest.TestCase):
         }
 
     def test_validation_accepts_an_integer_load_with_context(self) -> None:
-        pkg = self._package(0x82A30053, context_register="s5",
-                            aux_register="s4", aux_stack_offset=60)
+        pkg = self._package(0x82A30053, context_register="s5")
         self.assertEqual(validate_package(pkg), pkg)
         pkg["sites"][0]["handler"] = "shot_spread"
-        pkg["sites"][0]["aux_register"] = "s3"
         self.assertEqual(validate_package(pkg), pkg)
 
-    def test_validation_refuses_unknown_handler_and_context(self) -> None:
-        bad = self._package(0x82A30053, handler="unknown")
-        with self.assertRaisesRegex(EnhancementPackageError, r"host_value needs handler"):
-            validate_package(bad)
-        bad = self._package(0x82A30053, context_register="pc")
-        with self.assertRaisesRegex(EnhancementPackageError, r"context_register"):
-            validate_package(bad)
-        bad = self._package(0x82A30053, aux_register="s4")
-        with self.assertRaisesRegex(EnhancementPackageError, r"aux_stack_offset"):
-            validate_package(bad)
+    def test_validation_refuses_unknown_handler_context_and_request_fields(self) -> None:
+        """Weapon selection has no runtime consumer, so its handlers and the auxiliary request
+        fields it needed are refused by name rather than carried."""
+        for site, message in (
+            ({"handler": "unknown"}, r"host_value needs handler"),
+            ({"handler": "weapon_request"}, r"host_value needs handler"),
+            ({"handler": "weapon_commit"}, r"host_value needs handler"),
+            ({"context_register": "pc"}, r"context_register"),
+            ({"aux_register": "s4"}, r"aux_register"),
+            ({"aux_stack_offset": 60}, r"aux_stack_offset"),
+            ({"requires": ["OTHER"]}, r"host_value site is gated by its handler"),
+        ):
+            with self.subTest(site=site), self.assertRaisesRegex(EnhancementPackageError, message):
+                validate_package(self._package(0x82A30053, **site))
 
     def test_plans_an_integer_load(self) -> None:
         rewrite = plan_site_rewrite(
-            self._package(0x82A30053, context_register="s5",
-                          aux_register="s4", aux_stack_offset=60)["sites"][0],
+            self._package(0x82A30053, context_register="s5")["sites"][0],
             0x82A30053,
         )
         self.assertEqual(rewrite, {
             "kind": "host_value", "handler": "aim_lock", "rt": 3,
             "float": False, "context": 21, "base": 21, "offset": 83,
-            "aux": 20, "aux_stack_offset": 60,
         })
 
     def test_plans_a_float_load(self) -> None:
@@ -5552,21 +5552,150 @@ class TestHostValueSite(unittest.TestCase):
     def test_emits_the_stock_load_before_the_host_handler(self) -> None:
         from codegen import _enhanced_line
 
-        for word, rewrite, stock in (
-            (0x82A30053, {
+        for rewrite, stock, target in (
+            ({
                 "kind": "host_value", "handler": "aim_lock", "rt": 3, "float": False,
                 "context": 21, "base": 21, "offset": 83,
-            }, "s->r[3] = ((uint32_t)(int32_t)(int8_t)MEM_R8(s->r[21] + 83));"),
-            (0xC6210048, {
+            }, "s->r[3] = ((uint32_t)(int32_t)(int8_t)MEM_R8(s->r[21] + 83));", "s->r[3]"),
+            ({
                 "kind": "host_value", "handler": "shot_spread", "rt": 1, "float": True,
                 "context": 17, "base": 17, "offset": 72,
-            }, "s->fi[1] = MEM_R32(s->r[17] + 72);"),
+            }, "s->fi[1] = MEM_R32(s->r[17] + 72);", "s->fi[1]"),
         ):
             line = _enhanced_line(rewrite, f"    {stock}", None, "SYNTH_HOST_VALUE",
                                   0x00001000)
-            self.assertEqual(line.count(stock), 2, line)
-            self.assertIn(f"{stock} s->r[3]" if not rewrite["float"]
-                          else f"{stock} s->fi[1]", line)
+            # One load, always: the handler, not the timing package's switch, is the gate.
+            self.assertEqual(line.count(stock), 1, line)
+            self.assertNotIn("nk_enhancement_on", line)
+            self.assertIn(f"{stock} {target} = sr_driver_host_value(", line)
+
+    def test_the_handler_sees_the_address_and_object_from_before_the_load(self) -> None:
+        """A load whose target register is also its base and its context register
+        (lw $s1, 72($s1) with context_register s1) overwrites both. The handler must still see
+        the guest address the load read and the object the register held before it.
+
+        Failing before: the arguments were read after the load, so the handler got the loaded
+        value as its object and the loaded value plus 72 as its address.
+        """
+        if GCC is None:
+            self.skipTest("TOOLCHAIN_MISSING: needs a host compiler to run the generated site")
+        from codegen import _enhanced_line
+
+        sites = (
+            ({"kind": "host_value", "handler": "shot_spread", "rt": 17, "float": False,
+              "context": 17, "base": 17, "offset": 72},
+             "s->r[17] = MEM_R32(s->r[17] + 72);"),
+            ({"kind": "host_value", "handler": "aim_lock", "rt": 1, "float": True,
+              "base": 17, "offset": -8},
+             "s->fi[1] = MEM_R32(s->r[17] + -8);"),
+            ({"kind": "host_value", "handler": "aim_lock", "rt": 3, "float": False,
+              "context": 21, "base": 21, "offset": 83},
+             "s->r[3] = ((uint32_t)(int32_t)(int8_t)MEM_R8(s->r[21] + 83));"),
+        )
+        bodies = "\n".join(
+            f"static void site{i}(S *s) {{\n{_enhanced_line(rw, '    ' + stock, None, f'S{i}', 0x1000)}\n}}"
+            for i, (rw, stock) in enumerate(sites))
+        source = (
+            "#include <assert.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+            "typedef struct { uint32_t r[32]; uint32_t fi[32]; } S;\n"
+            "static uint32_t MEM_R32(uint32_t a) { return 0xA0000000u | (a & 0xffffu); }\n"
+            "static uint8_t MEM_R8(uint32_t a) { (void)a; return 0x80u; }\n"
+            "static int calls; static const char *last_handler;\n"
+            "static uint32_t last_address, last_value, last_object;\n"
+            "static uint32_t sr_driver_host_value(const char *h, uint32_t a, uint32_t v, uint32_t o) {\n"
+            "    calls++; last_handler = h; last_address = a; last_value = v; last_object = o;\n"
+            "    return v;\n"
+            "}\n"
+            f"{bodies}\n"
+            "int main(void) {\n"
+            "    S s; memset(&s, 0, sizeof s);\n"
+            "    s.r[17] = 0x1000u; site0(&s);\n"
+            "    assert(calls == 1 && strcmp(last_handler, \"shot_spread\") == 0);\n"
+            "    assert(last_address == 0x1048u && last_object == 0x1000u);\n"
+            "    assert(last_value == 0xA0001048u && s.r[17] == 0xA0001048u);\n"
+            "    s.r[17] = 0x1000u; site1(&s);\n"
+            "    assert(calls == 2 && last_address == 0x0ff8u && last_object == 0u);\n"
+            "    assert(s.fi[1] == 0xA0000ff8u && last_value == s.fi[1]);\n"
+            "    s.r[21] = 0x2000u; site2(&s);\n"
+            "    assert(calls == 3 && last_address == 0x2053u && last_object == 0x2000u);\n"
+            "    assert(last_value == 0xFFFFFF80u && s.r[3] == 0xFFFFFF80u);\n"
+            "    puts(\"PASS\");\n"
+            "    return 0;\n"
+            "}\n")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "sites.c").write_text(source, encoding="ascii")
+            exe = root / "sites.exe"
+            built = _run([GCC, "-std=c11", "-Wall", "-Werror", "-o", str(exe), str(root / "sites.c")],
+                         capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr + source)
+            ran = _run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr + source)
+            self.assertIn("PASS", ran.stdout)
+
+
+class TestExperimentalPackageStartup(_SynthTimingElfFixture):
+    """A build codegen makes with an Experimental package records, in its generated startup,
+    the executable it translated and the declaration the build carries (contract section 5.2):
+    the runtime loads no other declaration. A build without one records nothing."""
+
+    def _experimental(self, elf_bytes: bytes) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "id": "synth.experimental.ace",
+            "display_name": "Synthetic Experimental package",
+            "version": "0.1.0",
+            "category": "guest_memory_code_hook",
+            "target_title_id": "experimental-synth00000",
+            "game_version": "1.00",
+            "executable_sha256": hashlib.sha256(elf_bytes).hexdigest(),
+            "status": "experimental",
+            "experimental_reason": "Synthetic test.",
+            "capabilities": ["host_value"],
+            "hooks": [{"symbol": "synth_camera", "type": "notify"}],
+            "sites": [{
+                "id": "SYNTH_SPREAD",
+                "function": "synth_vblank_wait",
+                "insn_offset": 0,
+                "stock_digest": compute_stock_words_digest([self.words[0x00001100]]),
+                "transform": "host_value",
+                "handler": "shot_spread",
+                "context_register": "s1",
+            }],
+            "guest_addresses": [{"address": "0x08801000", "width": 4, "access": "read",
+                                 "purpose": "Read a synthetic pointer"}],
+        }
+
+    def test_generated_startup_records_the_package_and_its_executable(self) -> None:
+        self.words[0x00001100] = 0x8E310048    # lw $s1, 72($s1): target, base and context
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            elf_path = root / "fixture.elf"
+            elf = _write_synthetic_mips_elf(elf_path, self.words, self.entry)
+            package = self._experimental(elf)
+            package_path = root / "synth-ace.json"
+            package_path.write_text(json.dumps(package), encoding="utf-8")
+            package_path.with_suffix(".symbols.json").write_text(json.dumps(
+                {name: f"0x{addr:08x}" for name, addr in self.fn_addrs.items()}), encoding="utf-8")
+            stock_dir, hooked_dir = root / "stock", root / "hooked"
+            stock_dir.mkdir()
+            hooked_dir.mkdir()
+            rc, log, stock = self._run_codegen(elf_path, stock_dir / "out.c")
+            self.assertEqual(rc, 0, log)
+            self.assertFalse(any(b"sr_experimental_package_expect" in data or b"sr_driver_host_value" in data
+                                 for data in stock.values()))
+            rc, log, hooked = self._run_codegen(
+                elf_path, hooked_dir / "out.c", [f"--enhancement-package={package_path}"])
+            self.assertEqual(rc, 0, log)
+            main = hooked["out.c"].decode("utf-8")
+            registration = main[main.index("void sr_register_all(void) {"):]
+            declaration = enhancement_package.experimental_declaration_bytes(validate_package(package))
+            expect = (f'    sr_experimental_package_expect("{hashlib.sha256(elf).hexdigest()}", '
+                      f'"{hashlib.sha256(declaration).hexdigest()}");')
+            self.assertEqual(registration.count(expect), 1, registration)
+            generated = "".join(data.decode("utf-8") for data in hooked.values())
+            self.assertIn('sr_driver_host_value("shot_spread", _nk_hv_address, s->r[17], '
+                          '_nk_hv_object);', generated)
 
 
 class TestCodeHookBesideTiming(unittest.TestCase):

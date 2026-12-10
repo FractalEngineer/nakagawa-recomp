@@ -209,11 +209,13 @@ ge-texture-ref-selftest:
 
 native-core-tests: ge-texture-ref-selftest fbcap-selftest
 
-# ge-projection-override-selftest - the host projection hook changes only the
-# horizontal x row of a perspective matrix.
+# ge-projection-override-selftest - the Experimental package's projection override
+# (nk_experimental_projection_widen, src/rt/experimental_package.c) changes only the
+# horizontal x row of a perspective matrix, and only within its field-of-view range.
 ge-projection-override-selftest:
-	$(CC) $(CFLAGS) -Isrc/rt -o $(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT) \
-		tests/native/ge_projection_override_selftest.c $(LIBS) -lm
+	$(CC) $(CFLAGS) -Isrc/rt -Isrc/core -o $(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT) \
+		tests/native/ge_projection_override_selftest.c src/rt/experimental_package.c \
+		src/core/nk_json.c src/core/nk_shared_helpers.c src/rt/vfpu_tables.c $(LIBS) -lm
 	$(BUILD_DIR)/ge_projection_override_selftest$(EXE_EXT)
 native-core-tests: ge-projection-override-selftest
 

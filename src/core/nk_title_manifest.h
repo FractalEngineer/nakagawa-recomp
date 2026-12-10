@@ -68,7 +68,6 @@ typedef struct {
     /* The Experimental package declaration this build carries, when it has one.
        Empty for an authentic package or a package that carries no declaration. */
     char experimental_package_path[NK_MAX_PATH];
-    char experimental_package_pin[65];
     /* Experimental packages may carry the exact manifest used by their build.
      * Only the package validator fills these, after checking its input digest. */
     char launch_manifest_path[NK_MAX_PATH];

@@ -2944,9 +2944,10 @@ def build_package(
 
             runtime_package = enhancement_package.load_and_validate_package(enhancement_package_path)
             if runtime_package.get("status") == "experimental":
+                # The bytes whose SHA-256 codegen compiled into the generated startup.
                 declaration_name = "experimental-package.json"
-                (build_workspace / declaration_name).write_text(
-                    canonical_json(runtime_package), encoding="utf-8", newline="\n"
+                (build_workspace / declaration_name).write_bytes(
+                    enhancement_package.experimental_declaration_bytes(runtime_package)
                 )
                 package["experimental_package"] = declaration_name
         build_workspace.mkdir(parents=True, exist_ok=True)

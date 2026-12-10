@@ -518,9 +518,6 @@ void sdl3vk_set_mouse_look_handler(Sdl3VkMouseLookTarget target, Sdl3VkMouseLook
 typedef bool (*Sdl3VkMenuKeysEnabled)(void);
 void sdl3vk_set_menu_keys(int back_scancode, int confirm_scancode,
                           Sdl3VkMenuKeysEnabled enabled);
-enum { SDL3VK_WEAPON_PREVIOUS = -1, SDL3VK_WEAPON_NEXT = -2 };
-int sdl3vk_weapon_request_at(unsigned index);
-void sdl3vk_clear_weapon_requests(void);
 /* The pause keys, the overlay's input claim and the release mask, driven through the real
  * event path with a virtual gamepad (gpu-capture-selftest). Returns 1 on success. */
 int  sdl3vk_pause_input_selftest(void);

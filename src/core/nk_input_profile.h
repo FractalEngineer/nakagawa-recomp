@@ -286,12 +286,18 @@ typedef struct {
     bool invert_x;
     bool invert_y;         /* mouse up pushes the nub up unless inverted */
     uint8_t smoothing;     /* 0 = raw, up to NK_AIM_SMOOTHING_MAX: share of the last poll kept */
-    bool menu;             /* Experimental package: Q/E send the menu's own buttons */
-    bool weapon_select;    /* Experimental package: wheel and 1..5 choose a weapon */
-    bool reduce_recoil;    /* Experimental package: scale the title's shot spread */
-    uint8_t recoil_reduction;
-    bool disable_lock_on;  /* Experimental package: clear the local lock-on reads */
+    /* The Experimental package's switches (docs/ENHANCEMENT_CONTRACT.md section 5.2). Each is
+     * off by default and applies only to an Ace launch of a build that carries the package. */
+    bool menu;             /* the package's menu keys send the menu's own buttons */
+    bool reduce_recoil;    /* scale the title's shot spread by recoil_reduction */
+    uint8_t recoil_reduction; /* percent, 0..100 */
+    bool disable_lock_on;  /* clear the local lock-on reads */
+    uint8_t projection_fov;   /* 0 = off, else the horizontal field of view in degrees */
 } NkAimConfig;
+
+#define NK_AIM_RECOIL_REDUCTION_DEFAULT 100
+#define NK_AIM_PROJECTION_FOV_MIN 85
+#define NK_AIM_PROJECTION_FOV_MAX 120
 
 /* The smoothing carried from one poll to the next, in 1/256 mouse counts. */
 typedef struct {

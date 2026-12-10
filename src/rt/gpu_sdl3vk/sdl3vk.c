@@ -1960,52 +1960,6 @@ static Sdl3VkMouseLookApply s_native_mouse_apply;
 static float s_native_pending_x, s_native_pending_y;
 static uint64_t s_native_aim_last_ns;
 
-enum { WEAPON_REQUEST_CAP = 16, WEAPON_NUMBER_KEYS = 5 };
-static struct {
-    int requests[WEAPON_REQUEST_CAP];
-    unsigned count;
-    float wheel_fraction;
-} s_weapon_requests;
-
-static void weapon_requests_reset(void) {
-    memset(&s_weapon_requests, 0, sizeof s_weapon_requests);
-}
-
-static void weapon_request_push(int request) {
-    if (s_weapon_requests.count == WEAPON_REQUEST_CAP) return;
-    s_weapon_requests.requests[s_weapon_requests.count++] = request;
-}
-
-int sdl3vk_weapon_request_at(unsigned index) {
-    if (index >= s_weapon_requests.count) return 0;
-    return s_weapon_requests.requests[index];
-}
-
-void sdl3vk_clear_weapon_requests(void) {
-    s_weapon_requests.count = 0;
-}
-
-static void weapon_wheel_scroll(float y) {
-    if (!isfinite(y)) return;
-    const float whole = truncf(y);
-    const float total = s_weapon_requests.wheel_fraction + (y - whole);
-    const float carry = truncf(total);
-    s_weapon_requests.wheel_fraction = total - carry;
-    const float detents = whole + carry;
-    const int request = detents > 0.0f ? SDL3VK_WEAPON_NEXT : SDL3VK_WEAPON_PREVIOUS;
-    const unsigned count = (unsigned)fminf(fabsf(detents),
-                                           WEAPON_REQUEST_CAP - s_weapon_requests.count);
-    for (unsigned i = 0; i < count; ++i) weapon_request_push(request);
-}
-
-static int weapon_number_key(SDL_Scancode scancode) {
-    if (scancode >= SDL_SCANCODE_1 && scancode < SDL_SCANCODE_1 + WEAPON_NUMBER_KEYS)
-        return scancode - SDL_SCANCODE_1 + 1;
-    if (scancode >= SDL_SCANCODE_KP_1 && scancode < SDL_SCANCODE_KP_1 + WEAPON_NUMBER_KEYS)
-        return scancode - SDL_SCANCODE_KP_1 + 1;
-    return 0;
-}
-
 typedef struct {
     int scancode;
     uint32_t menu_button;
@@ -2247,10 +2201,6 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
-    const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-    const bool weapon_input = s_native_mouse_target && native_mouse_target() != 0 &&
-                              sdl3vk_get_input_profile()->aim.weapon_select;
-    if (s_native_mouse_target && !weapon_input) weapon_requests_reset();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         back_key_as_escape(&ev);
@@ -2298,7 +2248,6 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             aim_reset();
             nk_touch_controls_init(&s_touch);
-            weapon_requests_reset();
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -2325,7 +2274,7 @@ static void poll_input_on_this_stack(void *arg) {
             continue;
         }
         switch (ev.type) {
-        case SDL_EVENT_KEY_DOWN: {
+        case SDL_EVENT_KEY_DOWN:
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -2346,16 +2295,6 @@ static void poll_input_on_this_stack(void *arg) {
             if (ev.key.key == SDLK_F12 && !ev.key.repeat) sr_screenshot_request();
             /* While the keyboard is claimed its keys go to the keyboard only: a keyboard Enter that
              * confirms the field must not leave a START pulse behind for the title to see. */
-            const int weapon_slot = weapon_input && !s_pause_request && !s_text_claim &&
-                                    ev.key.windowID == SDL_GetWindowID(s_win) ?
-                                    weapon_number_key(ev.key.scancode) : 0;
-            if (weapon_slot) {
-                if (!ev.key.repeat) {
-                    sdl3vk_clear_weapon_requests();
-                    weapon_request_push(weapon_slot);
-                }
-                break;
-            }
             if (!ev.key.repeat && !s_text_claim) {
                 s_button_pulse |= contextual_key_down(ev.key.scancode);
                 /* Pressed anew after the keyboard closed: the game's own key again. */
@@ -2369,7 +2308,6 @@ static void poll_input_on_this_stack(void *arg) {
                     key_queue_push(key, 0);
             }
             break;
-        }
         case SDL_EVENT_TEXT_INPUT:
             if (s_text_claim) queue_text_utf8(ev.text.text);
             break;
@@ -2381,14 +2319,6 @@ static void poll_input_on_this_stack(void *arg) {
                                           ev.motion.which == SDL_PEN_MOUSEID)) break;
             s_mouse_fx += ev.motion.xrel;
             s_mouse_fy += ev.motion.yrel;
-            break;
-        case SDL_EVENT_MOUSE_WHEEL:
-            if (weapon_input && !s_pause_request && !s_text_claim &&
-                ev.wheel.windowID == SDL_GetWindowID(s_win) &&
-                ev.wheel.which != SDL_TOUCH_MOUSEID && ev.wheel.which != SDL_PEN_MOUSEID) {
-                weapon_wheel_scroll(ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ?
-                                    -ev.wheel.y : ev.wheel.y);
-            }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
             /* A click is a key of the profile (#1791): held until its release, and a pulse
@@ -2427,6 +2357,7 @@ static void poll_input_on_this_stack(void *arg) {
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
     /* The profile's keyboard keys (#1299). Its defaults are the GDI front-end's map
      * (gui.c read_keys); SR_PADSCRIPT keeps the defaults, as it does for the gamepad. */
+    const NkInputProfile *key_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
     bool keys[NK_HOST_KEY_LIMIT];
     host_key_state(k, key_count, s_mouse_held, keys);
     /* The on-screen keyboard's keys are its own (s_text_keys): neither its buttons nor its
@@ -2639,7 +2570,6 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (sink) {
         if (!s_claim_sink) {
             nk_input_gate_claim(&s_gate);
-            weapon_requests_reset();
             s_claim_saved_pulse = s_button_pulse;
             s_claim_saved_pad_pulse = s_pad_pulse;
             s_button_pulse = 0;
@@ -2685,7 +2615,6 @@ void sdl3vk_set_text_claim(int on) {
     if (on == s_text_claim) return;
     s_text_claim = on;
     if (on) {
-        weapon_requests_reset();
         s_key_head = 0;
         s_key_count = 0;
         /* A finger holding a button lets go: the game keeps none of it while the keyboard is

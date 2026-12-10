@@ -3323,6 +3323,44 @@ static void test_mouse_aim(void) {
     }
     assert(refused == 10);
 
+    /* The Experimental package's switches: off by default, written only once one is on (so
+     * a profile that never turned one on keeps its bytes), and range-checked when read. */
+    assert(!def.aim.menu && !def.aim.reduce_recoil && !def.aim.disable_lock_on);
+    assert(def.aim.recoil_reduction == NK_AIM_RECOIL_REDUCTION_DEFAULT && def.aim.projection_fov == 0);
+    assert(strstr(saved, "\"menu\"") == NULL && strstr(saved, "\"projection_fov\"") == NULL &&
+           strstr(saved, "\"reduce_recoil\"") == NULL && strstr(saved, "\"recoil_reduction\"") == NULL &&
+           strstr(saved, "\"disable_lock_on\"") == NULL);
+    {
+        NkInputProfile switches = profile;
+        switches.aim.menu = true;
+        switches.aim.reduce_recoil = true;
+        switches.aim.recoil_reduction = 60;
+        switches.aim.disable_lock_on = true;
+        switches.aim.projection_fov = NK_AIM_PROJECTION_FOV_MAX;
+        assert(nk_input_profile_save(&switches, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_load(&parsed, path, diag, sizeof(diag)) == NK_OK);
+        assert(memcmp(&parsed.aim, &switches.aim, sizeof(switches.aim)) == 0);
+        remove(path);
+        static const char *const kBad[] = {
+            "\"projection_fov\": 84", "\"projection_fov\": 121", "\"projection_fov\": 1",
+            "\"recoil_reduction\": 101", "\"menu\": 1", "\"weapon_select\": true",
+        };
+        for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); i++) {
+            const char *at = strstr(saved, "\"smoothing\": 40");
+            assert(at != NULL);
+            snprintf(text, sizeof(text), "%.*s%s,\n \"smoothing\": 40%s", (int)(at - saved), saved,
+                     kBad[i], at + strlen("\"smoothing\": 40"));
+            assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
+                   NK_OK);
+            assert(!parsed.aim.mouse && parsed.aim.projection_fov == 0);
+        }
+        const char *at = strstr(saved, "\"smoothing\": 40");
+        snprintf(text, sizeof(text), "%.*s\"projection_fov\": 0,\n \"smoothing\": 40%s",
+                 (int)(at - saved), saved, at + strlen("\"smoothing\": 40"));
+        assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
+        assert(parsed.aim.projection_fov == 0 && parsed.aim.smoothing == 40);
+    }
+
     /* A schema 4 file cannot carry aim (an older build would ignore it), and one with no
      * aim loads with aiming off. */
     {

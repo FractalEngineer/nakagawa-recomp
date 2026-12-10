@@ -42,8 +42,6 @@ FIXED = {
     "SR_ACE_REPORT": "",
     "SR_EXPERIMENTAL_60HZ": "0",
     "SR_EXPERIMENTAL_PACKAGE": "",
-    "SR_EXPERIMENTAL_PIN": "",
-    "SR_EXPERIMENTAL_FOV": "",
     "SR_PRESENT_UPSCALE": "off",
     "SR_MOVIE_UPSCALE": "off",
     "SR_GPU_GE": "1",

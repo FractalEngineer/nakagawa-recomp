@@ -164,13 +164,11 @@ ARGUMENT_REGISTERS = {
 PHASE_REGISTERS = {f"s{n}": 16 + n for n in range(8)}
 
 # A host_value site wraps a verified load with a runtime handler named by the package. The
-# handler sees the loaded value and may return a replacement; context_register and aux_register
-# name the guest values that identify the object and the request. Nothing here knows a title.
+# handler sees the loaded value and may return a replacement; context_register names the guest
+# value that identifies the object. Nothing here knows a title.
 HOST_VALUE_HANDLERS = frozenset({
     "aim_lock",
     "shot_spread",
-    "weapon_request",
-    "weapon_commit",
 })
 HOST_VALUE_REGISTERS = {
     **{f"s{n}": 16 + n for n in range(8)},
@@ -370,8 +368,6 @@ SITE_KEYS = frozenset({
     "gravity_axis",
     "handler",
     "context_register",
-    "aux_register",
-    "aux_stack_offset",
     *REFERENCE_KEYS,
 })
 
@@ -530,6 +526,8 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
 
     declared: set[tuple[str, str]] = set()
     declared_addresses: set[int] = set()
+    # (address, width, access) of every declaration: a guest field resolves only to one of these.
+    declared_accesses: set[tuple[int, int, str]] = set()
     for field, access_modes in (("guest_addresses", ("read", "write")), ("frame_input_writes", ("write",))):
         if field not in data:
             continue
@@ -562,6 +560,7 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
                 fail(f"{path}.address", f"duplicate {access} declaration for {address}")
             declared.add((address, access))
             declared_addresses.add(start)
+            declared_accesses.add((start, width, access))
 
     symbols = data.get("guest_symbols")
     if symbols is not None:
@@ -586,7 +585,8 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
             fail("guest_fields", "expected a non-empty object of symbolic guest fields")
         if data["category"] != "guest_memory_code_hook":
             fail("guest_fields", "guest_fields are available only to guest_memory_code_hook")
-        known = set(symbols) if isinstance(symbols, dict) else set()
+        symbol_addresses: dict[str, Any] = symbols if isinstance(symbols, dict) else {}
+        known = set(symbol_addresses)
         for name, field in fields.items():
             path = f"guest_fields.{name}"
             check_not_address_literal(name, path, "guest field")
@@ -612,6 +612,17 @@ def _validate_experimental(data: Mapping[str, Any]) -> None:
                 fail(f"{path}.offset", f"{offset} is not naturally aligned for width {width}")
             if field["access"] not in ("read", "write"):
                 fail(f"{path}.access", "expected read or write")
+            # The access list is what review reads, so a field reaches only what it names: a
+            # direct field is itself a declared access of its width and direction, and an
+            # indirect field goes through a pointer the package declares as a 4-byte read.
+            base_address = int(symbol_addresses[base], 16)
+            if field["indirect"]:
+                if (base_address, 4, "read") not in declared_accesses:
+                    fail(f"{path}.base",
+                         f"the pointer {base} of an indirect field is not a declared 4-byte read")
+            elif (base_address + offset, width, field["access"]) not in declared_accesses:
+                fail(path, f"0x{base_address + offset:08x} is not a declared {field['access']} "
+                           f"of width {width} in guest_addresses or frame_input_writes")
             purpose = field["purpose"]
             if (not isinstance(purpose, str) or not purpose.strip() or "\n" in purpose
                     or EXPERIMENTAL_TEXT_CONTROL_RE.search(purpose)):
@@ -1258,6 +1269,9 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
             fail(f"{path}.requires", "requires must be a non-empty list of site ids")
         if transform == "value_reference":
             fail(f"{path}.requires", "a value_reference site has no rewrite for requires to hold back")
+        if transform == "host_value":
+            fail(f"{path}.requires", "a host_value site is gated by its handler and the Ace launch, "
+                                     "not held back by requires")
     _validate_two_update_extras(site, path)
     if transform == "clip_x_widen":
         # Contract section 10.8: after the call at the site returns, the runtime scales the
@@ -1301,21 +1315,13 @@ def _validate_site_extras(site: Mapping[str, Any], path: str) -> None:
             fail(f"{path}.handler", f"host_value needs handler, one of {sorted(HOST_VALUE_HANDLERS)}")
         if site["word_count"] != 1:
             fail(f"{path}.word_count", "host_value names one load (word_count 1)")
-        for key in ("context_register", "aux_register"):
-            value = site.get(key)
-            if value is not None and (not isinstance(value, str) or value not in HOST_VALUE_REGISTERS):
-                fail(f"{path}.{key}",
-                     f"{key} must be one of {sorted(HOST_VALUE_REGISTERS)}, got {quoted(str(value))}")
-        if "aux_register" in site and "aux_stack_offset" not in site:
-            fail(f"{path}.aux_stack_offset", "aux_register needs aux_stack_offset")
-        if "aux_stack_offset" in site:
-            offset = site["aux_stack_offset"]
-            if (not isinstance(offset, int) or isinstance(offset, bool) or
-                    not 0 <= offset <= 65532 or offset % 4):
-                fail(f"{path}.aux_stack_offset",
-                     "aux_stack_offset must be a 4-byte-aligned integer in [0, 65532]")
+        value = site.get("context_register")
+        if value is not None and (not isinstance(value, str) or value not in HOST_VALUE_REGISTERS):
+            fail(f"{path}.context_register",
+                 f"context_register must be one of {sorted(HOST_VALUE_REGISTERS)}, "
+                 f"got {quoted(str(value))}")
     else:
-        for key in ("handler", "context_register", "aux_register", "aux_stack_offset"):
+        for key in ("handler", "context_register"):
             if key in site:
                 fail(f"{path}.{key}", f"{key} belongs only to host_value")
 
@@ -1665,7 +1671,7 @@ _V2_SITE_ONLY_KEYS = frozenset({
 })
 V2_SITE_KEYS = ((SITE_KEYS - {
     "clip_register", "clip_offsets", "odd_phase_condition",
-    "handler", "context_register", "aux_register", "aux_stack_offset",
+    "handler", "context_register",
 })
                 | _V2_SITE_ONLY_KEYS | {"off_phase_condition"})
 _V2_DATA_SITE_ONLY_KEYS = frozenset({"intervals", "bound", "role", "unit", "rounding", "note"})
@@ -2254,6 +2260,13 @@ def compute_stock_words_digest(words: Sequence[int]) -> str:
         raise ValueError("words must not be empty")
     raw = b"".join(struct.pack("<I", int(w) & 0xFFFFFFFF) for w in words)
     return hashlib.sha256(raw).hexdigest()
+
+
+def experimental_declaration_bytes(pkg_data: Mapping[str, Any]) -> bytes:
+    """The bytes of the Experimental declaration a package build carries (docs/ENHANCEMENT_CONTRACT.md
+    section 5.2): the validated package as canonical JSON. The build writes exactly these bytes
+    and codegen records their SHA-256, so the runtime loads no other declaration."""
+    return (json.dumps(pkg_data, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def compute_package_digest(pkg_data: Mapping[str, Any]) -> str:
@@ -5318,9 +5331,6 @@ def _plan_word_rewrite(site: Mapping[str, Any], w: int,
         }
         if "context_register" in site:
             rw["context"] = HOST_VALUE_REGISTERS[site["context_register"]]
-        if "aux_register" in site:
-            rw["aux"] = HOST_VALUE_REGISTERS[site["aux_register"]]
-            rw["aux_stack_offset"] = int(site["aux_stack_offset"])
         return rw
 
     if tf == "gate_30hz_store":

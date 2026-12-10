@@ -6,11 +6,15 @@
 #include "../core/nk_shared_helpers.h"
 #include "vfpu_tables.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define NK_EXPERIMENTAL_DECLARATION_MAX (256u * 1024u)
+/* The PSP RAM a declaration may name (docs/ENHANCEMENT_CONTRACT.md section 5.2): the first
+   32 MiB from SR_RAM_BASE, no extended RAM and no mirror. An indirect field must lie in it. */
+#define NK_EXPERIMENTAL_RAM_SIZE 0x02000000u
 
 static bool text_field(const NkJsonNode *obj, const char *key, const char **out) {
     const NkJsonNode *node = nk_json_obj_get(obj, key);
@@ -162,17 +166,102 @@ static bool read_values(NkExperimentalPackage *out, const NkJsonNode *map) {
     return true;
 }
 
-static bool load_declaration(const char *path, uint32_t image_base,
-                             const char *expected_digest,
-                             NkExperimentalPackage *out) {
+static void hex_digest(const uint8_t hash[32], char out[65]) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        out[i * 2] = hex[hash[i] >> 4];
+        out[i * 2 + 1] = hex[hash[i] & 15u];
+    }
+    out[64] = '\0';
+}
+
+static bool valid_digest(const char *text) {
+    if (!text || strlen(text) != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        const char c = text[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+static const NkExperimentalGuestAccess *declared_access(const NkExperimentalPackage *pkg,
+                                                        uint32_t address, uint32_t width,
+                                                        bool write) {
+    for (uint32_t i = 0; i < pkg->access_count; ++i) {
+        const NkExperimentalGuestAccess *access = &pkg->accesses[i];
+        if (access->address == address && access->width == width && access->writable == write)
+            return access;
+    }
+    return NULL;
+}
+
+static const NkExperimentalGuestSymbol *find_symbol(const NkExperimentalPackage *pkg,
+                                                    const char *name) {
+    for (uint32_t i = 0; i < pkg->symbol_count; ++i)
+        if (strcmp(pkg->symbols[i].name, name) == 0) return &pkg->symbols[i];
+    return NULL;
+}
+
+/* Each name a field or the code reads must be backed by the access list: the access list is
+   what review reads, so nothing reaches guest memory that it does not name. */
+static const char *check_declared(const NkExperimentalPackage *pkg) {
+    for (uint32_t i = 0; i < pkg->symbol_count; ++i) {
+        bool access_declared = false;
+        for (uint32_t j = 0; j < pkg->access_count; ++j) {
+            if (pkg->symbols[i].address == pkg->accesses[j].address) {
+                access_declared = true;
+                break;
+            }
+        }
+        if (!access_declared) return "a guest symbol is not declared in the access list";
+    }
+    for (uint32_t i = 0; i < pkg->field_count; ++i) {
+        const NkExperimentalGuestField *field = &pkg->fields[i];
+        const NkExperimentalGuestSymbol *base = find_symbol(pkg, field->base);
+        if (!base) return "a guest field names an undeclared base symbol";
+        if (field->indirect) {
+            if (!declared_access(pkg, base->address, 4u, false))
+                return "an indirect guest field's pointer is not a declared 4-byte read";
+        } else if (base->address > UINT32_MAX - field->offset ||
+                   !declared_access(pkg, base->address + field->offset, field->width,
+                                    field->writable)) {
+            return "a direct guest field is not a declared access of its width and direction";
+        }
+    }
+    return NULL;
+}
+
+bool nk_experimental_package_load(const char *path, const char *executable_sha256,
+                                  const char *declaration_sha256, bool ace,
+                                  NkExperimentalPackage *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->why = "not loaded";
-    if (!path || !path[0] || !expected_digest || strlen(expected_digest) != 64) return false;
+    if (!ace) {
+        out->why = "the Experimental package requires an Ace launch";
+        return false;
+    }
+    if (!valid_digest(executable_sha256) || !valid_digest(declaration_sha256)) {
+        out->why = "this build carries no Experimental package";
+        return false;
+    }
+    if (!path || !path[0]) {
+        out->why = "no Experimental package declaration was named";
+        return false;
+    }
     unsigned char *bytes = NULL;
     size_t size = 0;
     if (nk_read_file_bounded(path, NK_EXPERIMENTAL_DECLARATION_MAX, &bytes, &size) != NK_READ_FILE_OK) {
         out->why = "the declaration is unreadable";
+        return false;
+    }
+    uint8_t hash[32];
+    char actual[65];
+    sr_vfpu_sha256(bytes, size, hash);
+    hex_digest(hash, actual);
+    if (strcmp(actual, declaration_sha256) != 0) {
+        free(bytes);
+        out->why = "the declaration is not the one this build was made with";
         return false;
     }
     char error[160] = "";
@@ -192,7 +281,7 @@ static bool load_declaration(const char *path, uint32_t image_base,
         nk_json_free(root);
         return false;
     }
-    if (strcmp(expected_digest, digest) != 0) {
+    if (strcmp(executable_sha256, digest) != 0) {
         out->why = "the declaration names another executable";
         nk_json_free(root);
         return false;
@@ -214,21 +303,12 @@ static bool load_declaration(const char *path, uint32_t image_base,
         nk_json_free(root);
         return false;
     }
-    for (uint32_t i = 0; i < out->symbol_count; ++i) {
-        bool access_declared = false;
-        for (uint32_t j = 0; j < out->access_count; ++j) {
-            if (out->symbols[i].address == out->accesses[j].address) {
-                access_declared = true;
-                break;
-            }
-        }
-        if (!access_declared) {
-            out->why = "a guest symbol is not declared in the access list";
-            nk_json_free(root);
-            return false;
-        }
+    const char *undeclared = check_declared(out);
+    if (undeclared) {
+        out->why = undeclared;
+        nk_json_free(root);
+        return false;
     }
-    (void)image_base;
     out->loaded = true;
     out->why = "";
     snprintf(out->digest, sizeof(out->digest), "%s", digest);
@@ -236,39 +316,15 @@ static bool load_declaration(const char *path, uint32_t image_base,
     return true;
 }
 
-bool nk_experimental_package_load(const char *path, uint32_t image_base,
-                                  const uint8_t *image, size_t image_size,
-                                  NkExperimentalPackage *out) {
-    if (!image || image_size == 0) return false;
-    uint8_t hash[32];
-    sr_vfpu_sha256(image, image_size, hash);
-    static const char hex[] = "0123456789abcdef";
-    char actual[65];
-    for (size_t i = 0; i < sizeof(hash); ++i) {
-        actual[i * 2] = hex[hash[i] >> 4];
-        actual[i * 2 + 1] = hex[hash[i] & 15u];
-    }
-    actual[64] = '\0';
-    return load_declaration(path, image_base, actual, out);
-}
-
-bool nk_experimental_package_load_pin_digest(const char *path, uint32_t image_base,
-                                             const char *expected_digest,
-                                             NkExperimentalPackage *out) {
-    return load_declaration(path, image_base, expected_digest, out);
-}
-
 bool nk_experimental_package_symbol(const NkExperimentalPackage *pkg, const char *name,
                                     uint32_t *out_address) {
     if (!pkg || !pkg->loaded || !name || !out_address) return false;
-    for (uint32_t i = 0; i < pkg->symbol_count; ++i) {
-        if (strcmp(pkg->symbols[i].name, name) == 0) {
-            *out_address = pkg->symbols[i].address;
-            return true;
-        }
-    }
-    return false;
+    const NkExperimentalGuestSymbol *symbol = find_symbol(pkg, name);
+    if (!symbol) return false;
+    *out_address = symbol->address;
+    return true;
 }
+
 bool nk_experimental_package_value(const NkExperimentalPackage *pkg, const char *name,
                                    uint32_t *out_value) {
     if (!pkg || !pkg->loaded || !name || !out_value) return false;
@@ -277,65 +333,6 @@ bool nk_experimental_package_value(const NkExperimentalPackage *pkg, const char 
             *out_value = pkg->values[i].value;
             return true;
         }
-    }
-    return false;
-}
-
-bool nk_experimental_package_field(const NkExperimentalPackage *pkg, const char *name,
-                                   uint32_t object, uint32_t *out_address,
-                                   uint32_t *out_width, bool write) {
-    if (!pkg || !pkg->loaded || !name || !out_address || !out_width) return false;
-    for (uint32_t i = 0; i < pkg->field_count; ++i) {
-        const NkExperimentalGuestField *field = &pkg->fields[i];
-        if (strcmp(field->name, name) != 0 || (write && !field->writable))
-            continue;
-        uint32_t base = 0;
-        if (!nk_experimental_package_symbol(pkg, field->base, &base) ||
-            base > UINT32_MAX - field->offset)
-            continue;
-        if (field->indirect) {
-            if (!object || (object & 3u) || object > UINT32_MAX - field->offset)
-                continue;
-            base = object;
-        }
-        *out_address = base + field->offset;
-        *out_width = field->width;
-        return true;
-    }
-    return false;
-}
-
-bool nk_experimental_package_field_base(const NkExperimentalPackage *pkg, const char *name,
-                                        const char **out_base, bool *out_indirect) {
-    if (!pkg || !pkg->loaded || !name || !out_base || !out_indirect) return false;
-    for (uint32_t i = 0; i < pkg->field_count; ++i) {
-        const NkExperimentalGuestField *field = &pkg->fields[i];
-        if (strcmp(field->name, name) != 0) continue;
-        *out_base = field->base;
-        *out_indirect = field->indirect;
-        return true;
-    }
-    return false;
-}
-
-bool nk_experimental_package_field_access_ok(const NkExperimentalPackage *pkg,
-                                             const char *name, uint32_t object,
-                                             uint32_t width, bool write) {
-    if (!pkg || !pkg->loaded || !name) return false;
-    for (uint32_t i = 0; i < pkg->field_count; ++i) {
-        const NkExperimentalGuestField *field = &pkg->fields[i];
-        if (strcmp(field->name, name) != 0 || field->width != width ||
-            (write && !field->writable))
-            continue;
-        uint32_t base = 0;
-        if (!nk_experimental_package_symbol(pkg, field->base, &base)) continue;
-        if (field->indirect) {
-            if (!object || (object & 3u) || object > UINT32_MAX - field->offset)
-                continue;
-            return true;
-        }
-        if (base > UINT32_MAX - field->offset) continue;
-        return true;
     }
     return false;
 }
@@ -350,25 +347,182 @@ bool nk_experimental_package_capability(const NkExperimentalPackage *pkg, const 
 bool nk_experimental_package_access_ok(const NkExperimentalPackage *pkg,
                                        uint32_t address, uint32_t width, bool write) {
     if (!pkg || !pkg->loaded) return false;
-    for (uint32_t i = 0; i < pkg->access_count; ++i) {
-        const NkExperimentalGuestAccess *access = &pkg->accesses[i];
-        if (access->address == address && access->width == width &&
-            (!write || access->writable))
-            return true;
-    }
+    return declared_access(pkg, address, width, write) != NULL;
+}
+
+static bool io_ready(const NkExperimentalGuestIo *io) {
+    return io && io->readable && io->writable && io->read && io->write;
+}
+
+bool nk_experimental_package_resolve(const NkExperimentalPackage *pkg, const char *name,
+                                     uint32_t width, bool write,
+                                     const NkExperimentalGuestIo *io, uint32_t *out_address) {
+    if (!pkg || !pkg->loaded || !name || !out_address || !io_ready(io)) return false;
     for (uint32_t i = 0; i < pkg->field_count; ++i) {
         const NkExperimentalGuestField *field = &pkg->fields[i];
-        if (field->width != width || (write && !field->writable)) continue;
+        if (strcmp(field->name, name) != 0 || field->width != width || field->writable != write)
+            continue;
+        const NkExperimentalGuestSymbol *base = find_symbol(pkg, field->base);
+        if (!base) return false;
+        uint32_t address = 0;
         if (field->indirect) {
-            /* A pointer-based field is declared by its symbolic base and offset;
-             * the caller's field_access_ok() check pins the resolved object. */
-            return true;
+            /* The object is what the declared pointer holds now; nothing else can name it. */
+            if (!declared_access(pkg, base->address, 4u, false) ||
+                !io->readable(io->user, base->address, 4u))
+                return false;
+            const uint32_t object = io->read(io->user, base->address, 4u);
+            if (!object || (object & 3u) || object > UINT32_MAX - field->offset) return false;
+            address = object + field->offset;
+            if (address < SR_RAM_BASE || address - SR_RAM_BASE > NK_EXPERIMENTAL_RAM_SIZE - width)
+                return false;
+        } else {
+            if (base->address > UINT32_MAX - field->offset) return false;
+            address = base->address + field->offset;
+            if (!declared_access(pkg, address, width, write)) return false;
         }
-        uint32_t base = 0;
-        if (nk_experimental_package_symbol(pkg, field->base, &base) &&
-            base <= UINT32_MAX - field->offset &&
-            base + field->offset == address)
-            return true;
+        if (write ? !io->writable(io->user, address, width)
+                  : !io->readable(io->user, address, width))
+            return false;
+        *out_address = address;
+        return true;
     }
     return false;
+}
+
+bool nk_experimental_package_read(const NkExperimentalPackage *pkg, const char *name,
+                                  uint32_t width, const NkExperimentalGuestIo *io,
+                                  uint32_t *out_value) {
+    uint32_t address = 0;
+    if (!out_value || !nk_experimental_package_resolve(pkg, name, width, false, io, &address))
+        return false;
+    *out_value = io->read(io->user, address, width);
+    return true;
+}
+
+bool nk_experimental_package_write(const NkExperimentalPackage *pkg, const char *name,
+                                   uint32_t width, const NkExperimentalGuestIo *io,
+                                   uint32_t value) {
+    uint32_t address = 0;
+    if (!nk_experimental_package_resolve(pkg, name, width, true, io, &address)) return false;
+    io->write(io->user, address, width, value);
+    return true;
+}
+
+uint32_t nk_experimental_package_camera(const NkExperimentalPackage *pkg,
+                                        const NkExperimentalGuestIo *io) {
+    uint32_t active = 0, menu = 0, excluded_mode = 0, marker_value = 0, tag_value = 0;
+    uint32_t state = 0, mode = 0, camera = 0, marker = 0, tag = 0;
+    if (!nk_experimental_package_value(pkg, "gameplay_active", &active) ||
+        !nk_experimental_package_value(pkg, "gameplay_menu", &menu) ||
+        !nk_experimental_package_value(pkg, "camera_mode_excluded", &excluded_mode) ||
+        !nk_experimental_package_value(pkg, "camera_marker_value", &marker_value) ||
+        !nk_experimental_package_value(pkg, "camera_tag_value", &tag_value) ||
+        !nk_experimental_package_read(pkg, "gameplay_state_value", 2u, io, &state) ||
+        !nk_experimental_package_read(pkg, "camera_state_value", 4u, io, &mode))
+        return 0;
+    if ((state != (uint16_t)active && state != (uint16_t)menu) || mode == excluded_mode) return 0;
+    if (!nk_experimental_package_read(pkg, "camera_pointer_value", 4u, io, &camera) ||
+        !camera || (camera & 3u) ||
+        !nk_experimental_package_read(pkg, "camera_marker", 4u, io, &marker) ||
+        !nk_experimental_package_read(pkg, "camera_tag", 4u, io, &tag) ||
+        marker != marker_value || tag != tag_value)
+        return 0;
+    return camera;
+}
+
+static float bits_float(uint32_t bits) {
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static uint32_t float_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+/* The stock lens: a 55 degree vertical field of view on the 480x272 screen. */
+static float stock_horizontal_tan(void) {
+    return tanf(0.95993109f * 0.5f) * (480.0f / 272.0f);
+}
+
+bool nk_experimental_package_mouse_look(const NkExperimentalPackage *pkg,
+                                        const NkExperimentalGuestIo *io, uint32_t target,
+                                        float x, float y, int sensitivity,
+                                        bool invert_x, bool invert_y) {
+    uint32_t zoom_bits = 0, yaw_bits = 0, pitch_bits = 0;
+    if (!nk_experimental_package_capability(pkg, "native_aiming") || !target ||
+        !isfinite(x) || !isfinite(y) || (x == 0.0f && y == 0.0f) ||
+        nk_experimental_package_camera(pkg, io) != target ||
+        !nk_experimental_package_read(pkg, "zoom_value", 4u, io, &zoom_bits) ||
+        !nk_experimental_package_read(pkg, "camera_yaw", 4u, io, &yaw_bits) ||
+        !nk_experimental_package_read(pkg, "camera_pitch", 4u, io, &pitch_bits))
+        return false;
+    const float yaw = bits_float(yaw_bits), pitch = bits_float(pitch_bits);
+    const float zoom = bits_float(zoom_bits);
+    if (!isfinite(yaw) || !isfinite(pitch)) return false;
+    const float base = 1.0f / stock_horizontal_tan();
+    const float zoom_scale = zoom >= base && zoom <= 128.0f ? base / zoom : 1.0f;
+    const float gain = (float)sensitivity * zoom_scale / 60000.0f;
+    const float next_yaw = remainderf(yaw + (invert_x ? x : -x) * gain, 6.28318531f);
+    const float next_pitch = fmaxf(-1.30899694f, fminf(1.30899694f,
+                                                       pitch + (invert_y ? -y : y) * gain));
+    if (!isfinite(next_yaw)) return false;
+    /* Both writes resolve before either happens, so a camera is never left half turned. */
+    uint32_t yaw_address = 0, pitch_address = 0;
+    if (!nk_experimental_package_resolve(pkg, "camera_yaw_write", 4u, true, io, &yaw_address) ||
+        !nk_experimental_package_resolve(pkg, "camera_pitch_write", 4u, true, io, &pitch_address))
+        return false;
+    io->write(io->user, yaw_address, 4u, float_bits(next_yaw));
+    io->write(io->user, pitch_address, 4u, float_bits(next_pitch));
+    return next_yaw != yaw || next_pitch != pitch;
+}
+
+uint32_t nk_experimental_package_host_value(const NkExperimentalPackage *pkg,
+                                            const char *handler, uint32_t value,
+                                            uint32_t object,
+                                            const NkExperimentalSwitches *switches,
+                                            const NkExperimentalGuestIo *io) {
+    if (!handler || !switches || !switches->ace ||
+        !nk_experimental_package_capability(pkg, "host_value"))
+        return value;
+    if (strcmp(handler, "aim_lock") == 0)
+        return switches->disable_lock_on ? 0u : value;
+    if (strcmp(handler, "shot_spread") == 0) {
+        if (!switches->reduce_recoil || switches->recoil_reduction > 100u || !object ||
+            object != nk_experimental_package_camera(pkg, io))
+            return value;
+        float spread = bits_float(value);
+        if (!isfinite(spread) || spread <= 0.0f) return value;
+        spread *= (100.0f - (float)switches->recoil_reduction) / 100.0f;
+        return float_bits(spread);
+    }
+    return value;
+}
+
+bool nk_experimental_package_menu_key_names(const NkExperimentalPackage *pkg,
+                                            char back[2], char confirm[2]) {
+    uint32_t back_key = 0, confirm_key = 0;
+    if (!back || !confirm || !nk_experimental_package_capability(pkg, "menu_shortcuts") ||
+        !nk_experimental_package_value(pkg, "menu_back_key", &back_key) ||
+        !nk_experimental_package_value(pkg, "menu_confirm_key", &confirm_key) ||
+        back_key < 'a' || back_key > 'z' || confirm_key < 'a' || confirm_key > 'z' ||
+        back_key == confirm_key)
+        return false;
+    back[0] = (char)back_key;
+    back[1] = '\0';
+    confirm[0] = (char)confirm_key;
+    confirm[1] = '\0';
+    return true;
+}
+
+void nk_experimental_projection_widen(float proj[16], unsigned fov) {
+    if (!proj || fov < NK_EXPERIMENTAL_FOV_MIN || fov > NK_EXPERIMENTAL_FOV_MAX) return;
+    const float ratio = stock_horizontal_tan() / tanf((float)fov * 0.00872664626f);
+    if (!(ratio < 1.0f) || !isfinite(ratio)) return;
+    proj[0] *= ratio;
+    proj[4] *= ratio;
+    proj[8] *= ratio;
+    proj[12] *= ratio;
 }
