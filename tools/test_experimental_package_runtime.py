@@ -104,26 +104,33 @@ HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 
-/* 64 KiB of synthetic guest memory at 0x08800000; everything else is unmapped. */
+/* 64 KiB of synthetic guest memory at 0x08800000, and 4 KiB at the start of VRAM, which the
+   host maps as guest memory but which is not user RAM; everything else is unmapped. */
 #define BASE 0x08800000u
 #define SIZE 0x10000u
+#define VRAM 0x04000000u
 static uint8_t g_ram[SIZE];
+static uint8_t g_vram[0x1000];
 static unsigned g_writes;
 
-static bool mapped(uint32_t a, uint32_t w) { return a >= BASE && a - BASE <= SIZE - w; }
+static bool in_ram(uint32_t a, uint32_t w) { return a >= BASE && a - BASE <= SIZE - w; }
+static bool in_vram(uint32_t a, uint32_t w) { return a >= VRAM && a - VRAM <= sizeof g_vram - w; }
+static bool mapped(uint32_t a, uint32_t w) { return in_ram(a, w) || in_vram(a, w); }
+static uint8_t *host(uint32_t a, uint32_t w) {
+    assert(mapped(a, w));
+    return in_ram(a, w) ? &g_ram[a - BASE] : &g_vram[a - VRAM];
+}
 static bool readable(void *u, uint32_t a, uint32_t w) { (void)u; return mapped(a, w); }
 static bool writable(void *u, uint32_t a, uint32_t w) { (void)u; return mapped(a, w); }
 static uint32_t rd(void *u, uint32_t a, uint32_t w) {
     (void)u;
-    assert(mapped(a, w));
     uint32_t v = 0;
-    memcpy(&v, &g_ram[a - BASE], w);
+    memcpy(&v, host(a, w), w);
     return v;
 }
 static void wr(void *u, uint32_t a, uint32_t w, uint32_t v) {
     (void)u;
-    assert(mapped(a, w));
-    memcpy(&g_ram[a - BASE], &v, w);
+    memcpy(host(a, w), &v, w);
     g_writes++;
 }
 static void put32(uint32_t a, uint32_t v) { memcpy(&g_ram[a - BASE], &v, 4); }
@@ -199,6 +206,12 @@ int main(int argc, char **argv) {
     assert(!nk_experimental_package_resolve(&pkg, "camera_yaw_write", 4u, true, &io, &address));
     put32(0x08801000u, 0x00010000u);          /* below RAM */
     assert(!nk_experimental_package_resolve(&pkg, "camera_yaw", 4u, false, &io, &address));
+    put32(0x08801000u, VRAM);                 /* mapped guest memory, but not user RAM */
+    assert(!nk_experimental_package_resolve(&pkg, "camera_yaw", 4u, false, &io, &address));
+    assert(!nk_experimental_package_resolve(&pkg, "camera_yaw_write", 4u, true, &io, &address));
+    g_writes = 0;
+    assert(!nk_experimental_package_mouse_look(&pkg, &io, VRAM, 1.0f, 0.0f, 100, false, false));
+    assert(g_writes == 0);
     put32(0x08801000u, CAMERA + 2u);          /* misaligned object */
     assert(!nk_experimental_package_read(&pkg, "camera_yaw", 4u, &io, &value));
     put32(0x08801000u, 0u);
