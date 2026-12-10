@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 /* A focused check of the host-only perspective projection override: the production
    nk_experimental_projection_widen (src/rt/experimental_package.c) that the runtime hands
