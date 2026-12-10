@@ -6637,6 +6637,10 @@ static void test_package_build_lifecycle(const char *self_executable) {
                     char carried[NK_MAX_PATH];
                     snprintf(carried, sizeof(carried), "%s%cexperimental-package.json",
                              cull_info.package_root, sep);
+                    if (strcmp(cull_info.experimental_package_path, carried) != 0) {
+                        fprintf(stderr, "experimental package path [%s], expected [%s]\n",
+                                cull_info.experimental_package_path, carried);
+                    }
                     assert(strcmp(cull_info.experimental_package_path, carried) == 0);
                 } else {
                     assert(cull_info.experimental_package_path[0] == '\0');

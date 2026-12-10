@@ -6367,11 +6367,27 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         return NK_RUNTIME_PACKAGE_STALE;
     }
     json_free(report);
+    /* The Experimental package declaration a build carries (contract section 5.2): a path
+       inside the package, read while the package document is still held. */
+    char experimental_package[NK_MAX_PATH] = "";
+    const JsonNode *experimental = obj_get(package, "experimental_package");
+    if (experimental) {
+        const char *relative = NULL;
+        if (!package_string(experimental, &relative) || !is_valid_artifact_path(relative) ||
+            !package_join_path(experimental_package, sizeof(experimental_package),
+                               package_root, relative)) {
+            package_rebuild_reason(reason, reason_size,
+                                   "Package experimental_package is not a path inside the package.");
+            json_free(package);
+            return NK_RUNTIME_PACKAGE_INCOMPATIBLE;
+        }
+    }
     json_free(package);
 
     bool cacheable = strlen(package_root) < sizeof(resolved_info.package_root) &&
                      strlen(resolved_executable) < sizeof(resolved_info.executable_path) &&
-                     strlen(resolved_image) < sizeof(resolved_info.image_path);
+                     strlen(resolved_image) < sizeof(resolved_info.image_path) &&
+                     strlen(experimental_package) < sizeof(resolved_info.experimental_package_path);
     if (out_info && !cacheable) {
         /* A rebuild writes the same paths again, so the card names what fixes it. */
         if (reason && reason_size) {
@@ -6386,19 +6402,8 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
         memcpy(resolved_info.executable_path, resolved_executable,
                strlen(resolved_executable) + 1);
         memcpy(resolved_info.image_path, resolved_image, strlen(resolved_image) + 1);
-        {
-            const JsonNode *experimental = obj_get(package, "experimental_package");
-            if (experimental) {
-                const char *relative = NULL;
-                if (!package_string(experimental, &relative) ||
-                    !is_valid_artifact_path(relative) ||
-                    !package_join_path(resolved_info.experimental_package_path,
-                                       sizeof(resolved_info.experimental_package_path),
-                                       package_root, relative)) {
-                    resolved_info.experimental_package_path[0] = '\0';
-                }
-            }
-        }
+        memcpy(resolved_info.experimental_package_path, experimental_package,
+               strlen(experimental_package) + 1);
         if (!is_experimental) {
             /* The publication point. A catalog clear/reload landing here must
                not be absorbed into the entry: the digest below is the one that
