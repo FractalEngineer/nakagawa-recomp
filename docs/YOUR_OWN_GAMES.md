@@ -36,10 +36,12 @@ Importing a disc doesn't change its status. The **EXPERIMENTAL** badge on the ga
   from a local folder as they are and decrypts nothing. The project
   doesn't include, share or upload them. Connect your PSP by USB as [Copying the fonts from your PSP](SETUP.md#copying-the-fonts-from-your-psp)
   describes and choose **GET FONTS FROM MY PSP** in **Settings > PSP FONTS**, or
-  copy them to a folder and run `python tools/nk_cli.py fonts import <folder>`.
-  If two files cover the same slot, pick one with `--choose <slot>=<file>`
-  (slots: `japanese`, `latin`, `korean`). Check the result with
-  `python tools/nk_cli.py fonts status`. Without them, Nakagawa uses open
+  copy them to a folder and choose **CHOOSE FONT FILES** there. From a source
+  checkout, `python tools/nk_cli.py fonts import <folder>` does the same; the
+  release ZIP has no `python` on `PATH`, so use the Settings page there.
+  If two files cover the same slot, the command takes `--choose <slot>=<file>`
+  (slots: `japanese`, `latin`, `korean`), and
+  `python tools/nk_cli.py fonts status` shows the result. Without them, Nakagawa uses open
   replacement fonts that the project builds with its own converter
   (`tools/ttf2pgf.py`, [#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)).
 
@@ -323,6 +325,14 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
+If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
+uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+an image at a later size, the note says that affected frames used normal scaling; another size may
+still work. Both reasons appear when both parts fail. Starting a new session clears these session
+notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
+preset-refusal note for that part.
+
 ## Texture packs
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
@@ -493,10 +503,10 @@ any command with `--help` for its exact options. The runtime's environment switc
   - `inspect` returns `0` for a supported disc, `1` on an inspection error, and `2` if inspection completes
     but the disc is unsupported. An unsupported result shows `supported: false` with `--json`.
   - `build-package` returns `0` when the package is ready. An invalid disc ID or a refused title lock
-    returns `2`. AOT staging or compile failures can also return `2`. The CLI reports some planner failures,
-    including unsupported build paths and missing private backends, as compile failures with exit status `1`.
-    Use the diagnostic or the `--progress-json` failure event to distinguish causes. Every other refusal before
-    or during the build, such as a missing library entry or a failed preflight, also returns `1`.
+    returns `2`. AOT staging or compile failures can also return `2`. When the build planner refuses the build,
+    the command keeps the planner's exit status: an unsupported build path (`PACKAGE_UNSUPPORTED_PATH`) returns
+    `2`. Use the diagnostic or the `--progress-json` failure event to distinguish causes. Every other refusal
+    before or during the build, such as a missing library entry or a failed preflight, returns `1`.
 - **Fail closed.** A step that can't be done correctly stops with a named reason; nothing reports a success it
   didn't achieve.
 
@@ -511,7 +521,7 @@ any command with `--help` for its exact options. The runtime's environment switc
 | `fonts import <folder> [--choose SLOT=FILE] [--json]` | `.pgf` font files you dumped from your own PSP | Copies them into the player data for the `japanese`, `latin` and `korean` slots |
 | `fonts status [--project-root DIR] [--json]` | The player data and project `font/` folder | The source of each font slot |
 | `fonts remove (--slot SLOT \| --all)` | The player data | Removes fonts this tool imported |
-| `bringup <iso> --work-dir DIR --report FILE [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). |
+| `bringup <iso> --work-dir DIR --report FILE [--decrypt-with-disc-check] [--launch-timeout S] [--instruction-trace] [--capture-rounds N]` | A PSP `.iso` | Runs bring-up in a private work folder with a launch timeout and a local JSON report. A stop at a new code capture can trigger another build within the `N`-round limit ([code capture](DEBUGGING.md)). With `--decrypt-with-disc-check`, it first runs the player's disc check to decrypt supported programs and modules from the disc into the [per-title folder](SETUP.md#per-title-decrypted-input-folder-standalone-player-and-cli). |
 | `vram <image> --addr A --width W --height H --format F [...] --output PNG` | A 2 MiB raw VRAM capture | Decodes one surface to PNG; `--from-sidecar FILE --out-dir DIR` exports every surface a runtime capture describes |
 
 ### Privacy boundary

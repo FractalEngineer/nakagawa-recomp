@@ -502,7 +502,8 @@ int main(void) {{
     def test_untranslated_regimm_words_in_a_body_that_loads_sp_are_walked(self):
         """REGIMM words codegen does not translate, in a body that loads $sp (#2373).
 
-        The frame walk (_sp_exit_walk) runs only for a body that loads $sp. It steps every
+        The frame walk (_sp_exit_walk) runs only for a body that loads $sp, or writes it from
+        registers (#3576). It steps every
         word is_control() does not call a transfer, and every delay slot, through _frame_step,
         which asks _gpr_writes what the word writes. _gpr_writes called every REGIMM word a
         transfer (None), and bltzall/bgezall are transfers is_control() leaves out, so a trap
@@ -1158,12 +1159,42 @@ class _WalkElf:
 
 
 def _stock_sp_exit_walk(elf, start, insns, labels):
-    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference."""
-    read32, rt, rs, rd = codegen.read32, codegen.rt, codegen.rs, codegen.rd
-    own_sp = codegen._OWN_SP
-    if not any((read32(elf, addr) or 0) >> 26 == 0x23 and rt(read32(elf, addr)) == 29
-               for addr in insns):
+    """_sp_exit_walk as it was before the fan-out skip, kept verbatim as the reference, with
+    the register-sourced $sp writes of #3576 (_HELD_SP, and their run-time checks) and the
+    two-step loads of #3700 added as the walk has them, and the `subu sp, sp, reg` of a
+    register known negative on every path, found by a first pass as the walk's is (#3858,
+    review of #3873)."""
+    read32, rt = codegen.read32, codegen.rt
+    explicit_sp_write = any(
+        ((w := read32(elf, addr)) or 0) >> 26 == 0x23 and rt(w) == 29
+        or codegen._writes_sp_from_registers(w)
+        for addr in insns
+    )
+    may_raise = codegen._may_raise_sp_by_a_known_register(elf, insns)
+    if not (explicit_sp_write or may_raise
+            or any(codegen._moves_into_sp(read32(elf, addr)) for addr in insns)):
         return frozenset(), frozenset(), frozenset()
+    known: tuple = ({}, {})
+    if may_raise:
+        known = _stock_sp_walk_pass(elf, start, insns, labels, None)[3]
+    guest, exits, foreign = _stock_sp_walk_pass(elf, start, insns, labels, known)[:3]
+    if not (explicit_sp_write or may_raise or foreign):
+        return frozenset(), frozenset(), frozenset()
+    return guest, exits, foreign
+
+
+def _stock_sp_walk_pass(elf, start, insns, labels, known):
+    """One pass of _stock_sp_exit_walk, as codegen._sp_walk_pass is one of the walk's."""
+    read32, rs, rd = codegen.read32, codegen.rs, codegen.rd
+    own_sp, held_sp = codegen._OWN_SP, codegen._HELD_SP
+    found: tuple = ({}, {})
+
+    def fixed(which, addr, regs):
+        if known is None:
+            found[which][addr] = {k: v for k, v in regs.items() if k >= codegen._KNOWN}
+            return None
+        return known[which].get(addr, {})
+
     states: dict = {}
     work: list = []
     guest: set = set()
@@ -1172,7 +1203,7 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
 
     def leave(addr, regs):
         exits.add(addr)
-        if own_sp not in regs:
+        if own_sp not in regs or held_sp not in regs:
             guest.add(addr)
 
     def reach(addr, regs, slots, exit_at=None):
@@ -1188,7 +1219,7 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
         states[addr] = (regs, slots)
         work.append(addr)
 
-    reach(start, {29: 0, own_sp: 0}, {})
+    reach(start, {29: 0, own_sp: 0, held_sp: 0}, {})
     while work:
         addr = work.pop()
         regs, slots = states[addr]
@@ -1196,15 +1227,26 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
         if w is None or codegen.is_eret(w):
             continue
         if not codegen.is_control(w):
-            if codegen._loads_foreign_sp(w, regs, slots):
+            before = fixed(0, addr, regs)
+            if (codegen._loads_foreign_sp(w, regs, slots)
+                    or codegen._writes_sp_from_registers(w, before)):
                 foreign.add(addr)
-            reach(addr + 4, *codegen._frame_step(w, regs, slots))
+            reach(addr + 4, *codegen._frame_step(w, regs, slots, before))
             continue
-        slot = read32(elf, addr + 4)
-        if codegen._loads_foreign_sp(slot, regs, slots):
-            foreign.add(addr + 4)
-        after = codegen._frame_step(slot, regs, slots) if slot is not None else (regs, slots)
         op, fn = w >> 26, w & 0x3F
+        link_reg = 31 if op == 3 or codegen.is_link(w) else 0
+        if op == 0 and fn == 0x09:
+            link_reg = rd(w)
+        if link_reg and codegen._LOADED + link_reg in regs:
+            regs = {reg: offset for reg, offset in regs.items()
+                    if reg != codegen._LOADED + link_reg}
+        slot = read32(elf, addr + 4)
+        before = fixed(1, addr, regs)
+        if (codegen._loads_foreign_sp(slot, regs, slots)
+                or codegen._writes_sp_from_registers(slot, before)):
+            foreign.add(addr + 4)
+        after = (codegen._frame_step(slot, regs, slots, before) if slot is not None
+                 else (regs, slots))
         if op == 2:
             reach(codegen.jump_target(addr, w), *after, exit_at=addr)
         elif (op == 0 and fn in (0x08, 0x09) and (fn == 0x08 or rd(w) == 0)):
@@ -1214,12 +1256,13 @@ def _stock_sp_exit_walk(elf, start, insns, labels):
                     reach(label, *after)
         elif op == 3 or (op == 0 and fn == 0x09) or codegen.is_link(w):
             kept = {k: v for k, v in after[0].items()
-                    if k in codegen._CALL_SAVED_GPRS or k == own_sp}
+                    if k in codegen._CALL_SAVED_GPRS or k in (own_sp, held_sp)
+                    or k - codegen._LOADED in codegen._CALL_SAVED_GPRS}
             reach(addr + 8, kept, after[1])
         else:
             reach(codegen.branch_target(addr, w), *after, exit_at=addr)
             reach(addr + 8, *((regs, slots) if codegen.is_likely(w) else after))
-    return frozenset(guest), frozenset(exits), frozenset(foreign)
+    return frozenset(guest), frozenset(exits), frozenset(foreign), found
 
 
 def _beq_words(src: int, dst: int, rs_reg: int = 9, rt_reg: int = 10) -> int:
@@ -1498,6 +1541,335 @@ def _restore_totals(target: dict[str, int], before: dict[str, int]) -> None:
     """Put a module-level table of run totals back as a test found it."""
     target.clear()
     target.update(before)
+
+
+class RegisterSpWriteExitTests(unittest.TestCase):
+    """An exit after `addu sp, sp, reg` leaves $sp as the guest set it (#3576).
+
+    GCC's MIPS eh_return epilogue adds the unwinder's stack adjustment in $v1 to $sp in the
+    delay slot of its `jr ra`. Restoring the entry $sp at that exit undid the adjustment. A
+    sum or difference of two registers written to $sp makes the exits it reaches the guest's,
+    as a $sp load does (#1935), until the body writes $sp a known value or `move sp, reg`
+    again, as an alloca's epilogue does, so such a body keeps its restore. Each such write is
+    checked when it runs, as such a load is (_sp_load_check): the third set of the walk. An
+    alloca's `subu sp, sp, reg` is no such write: it only lowers $sp inside the frame, so it
+    is an ordinary adjustment, and a census build keeps wrapping its body (review of #3589).
+    """
+
+    _ADDU_SP_SP_V1 = 0x03A3E821  # addu sp, sp, v1
+    _ADD_SP_SP_V1 = 0x03A3E820   # add  sp, sp, v1
+    _SUBU_SP_SP_V1 = 0x03A3E823  # subu sp, sp, v1, an alloca's shape
+
+    @staticmethod
+    def _walk(words: list[int]) -> list[list[int]]:
+        elf, insns, labels = _walk_flow(words)
+        return [[(a - _WALK_BASE) // 4 for a in sorted(part)]
+                for part in codegen._sp_exit_walk(elf, _WALK_BASE, insns, labels,
+                                                  ranges=_walk_span(elf))]
+
+    def test_an_exit_after_a_register_sp_write_keeps_the_guest_sp(self):
+        """The issue's body: the exit returns with no restore, and the entry is the guest's."""
+        owner = 0x00001000
+        for name, write in (("addu", self._ADDU_SP_SP_V1), ("add", self._ADD_SP_SP_V1)):
+            words = {
+                owner: 0x27BDFFF0,       # addiu sp, sp, -16
+                owner + 4: 0x27BD0010,   # addiu sp, sp, 16
+                owner + 8: 0x03E00008,   # jr ra
+                owner + 12: write,       # the stack adjustment, in the delay slot
+            }
+            previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+            try:
+                codegen.GUEST_SP_ENTRIES.clear()
+                with self.subTest(name), \
+                        scratch_dir.TemporaryDirectory(prefix="sp_register_") as tmp:
+                    path = Path(tmp) / "sp_register.elf"
+                    path.write_bytes(_synthetic_elf(words, owner))
+                    elf = analyze.Elf(os.fspath(path))
+                    starts, ranges = analyze.analyze(elf)
+                    body = "\n".join(codegen.emit_function(elf, owner, ranges, starts))
+                    slot = body.index(f"sr_begin(s, 0x{owner + 12:08x}u, 0x{write:08x}u);")
+                    after = [line.strip() for line in body[slot:].split("\n")[1:4]]
+                    # The write is checked when it runs (_sp_load_check), as a move by a
+                    # register: it leaves the frame only at or above the entry $sp. Then the
+                    # exit returns with the verdict and no restore.
+                    self.assertEqual(after[0], "if (s->r[29] >= _sp_entry) "
+                                               "{ _sp_kept = SR_TAIL_RELEASES;", body)
+                    self.assertEqual(after[2], "sr_tail_note_exit(_sp_kept, _sp_named); return; }",
+                                     body)
+                    self.assertNotIn("s->r[29] = _sp_entry; return;", body)
+                    self.assertEqual(codegen.GUEST_SP_ENTRIES, {owner})
+            finally:
+                _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def test_a_move_by_a_register_is_checked_on_its_own_terms(self):
+        """Third review of #3589: `addu sp, sp, reg` (either operand order, or `add`) moves $sp
+        by a register, so a move down is an alloca by a negative size and stays in the frame;
+        it leaves only at or above the entry $sp. A write of $sp from two other registers is a
+        switch to wherever they point and keeps a load's full verdict."""
+        cases = (
+            ("addu sp, sp, v1", 0x03A3E821, True),
+            ("addu sp, v1, sp", 0x007DE821, True),
+            ("add sp, sp, v1", 0x03A3E820, True),
+            ("addu sp, a0, a1", 0x0085E821, False),
+            ("subu sp, a0, a1", 0x0085E823, False),
+        )
+        for name, word, adjust in cases:
+            with self.subTest(name):
+                self.assertTrue(codegen._writes_sp_from_registers(word))
+                self.assertEqual(codegen._adjusts_sp_by_register(word), adjust)
+                text = codegen._sp_load_check("LINE", adjust=codegen._adjusts_sp_by_register(word))
+                if adjust:
+                    self.assertIn("if (s->r[29] >= _sp_entry) {", text)
+                    self.assertIn("sr_tail_release_bound(_sp_named, s->r[29], s->r[29])", text)
+                    self.assertNotIn("_sp_load", text)
+                else:
+                    self.assertIn("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", text)
+        self.assertFalse(codegen._adjusts_sp_by_register(0x03A2E823))   # subu sp, sp, v0
+
+    def test_only_the_exits_the_write_reaches_are_the_guests(self):
+        """The other path writes no $sp at all and makes a call before its exit: that exit
+        keeps the restore."""
+        words = [
+            _beq_words(0, 4, 4, 0),     # 0 beq   a0, zero, 4
+            0x00000000,                 # 1 nop
+            0x03E00008,                 # 2 jr    ra
+            self._ADDU_SP_SP_V1,        # 3 addu  sp, sp, v1
+            0x0320F809,                 # 4 jalr  t9
+            0x00000000,                 # 5 nop
+            0x03E00008,                 # 6 jr    ra
+            0x00000000,                 # 7 nop
+        ]
+        self.assertEqual(self._walk(words), [[2], [2, 6], [3]])
+
+    def test_a_sum_into_another_register_keeps_the_restore(self):
+        """Only a write to $sp hands $sp to the guest: `addu v0, a0, a1` and `subu v0, a0, a1`
+        are ordinary words, so the exit keeps its restore and neither is checked (review of
+        #3589, mutants MC and MC2). The register write of $sp makes the walk run, and the sums
+        sit after `move sp, fp`, where nothing but them could drop the held restore."""
+        words = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0x03A2E821,                 # 2 addu  sp, sp, v0
+            0x03C0E821,                 # 3 addu  sp, fp, zero
+            0x27BD0020,                 # 4 addiu sp, sp, 32
+            0x00851023,                 # 5 subu  v0, a0, a1
+            0x03E00008,                 # 6 jr    ra
+            0x00851021,                 # 7 addu  v0, a0, a1, in the delay slot
+        ]
+        self.assertEqual(self._walk(words), [[], [6], [2]])
+
+    def test_move_sp_from_an_unknown_fp_gives_the_contract_back(self):
+        """A piece of a function moves $sp by a register sum, then frees through the $fp its
+        head bound: $sp is not a known offset after `move sp, fp`, but the move keeps the
+        contract, as it did before."""
+        words = [
+            0x03A2E821,                 # 0 addu  sp, sp, v0
+            0x03C0E821,                 # 1 addu  sp, fp, zero
+            0x8FBF001C,                 # 2 lw    ra, 28(sp)
+            0x03E00008,                 # 3 jr    ra
+            0x27BD0020,                 # 4 addiu sp, sp, 32
+        ]
+        self.assertEqual(self._walk(words), [[], [3], [0]])
+
+    def test_an_alloca_freed_through_fp_keeps_the_restore(self):
+        """`subu sp, sp, v0` allocates; `move sp, fp` frees it. The alloca is an ordinary
+        adjustment, not a register write of $sp, so the walk does not run and the body is an
+        ordinary one: no exit is the guest's, and nothing is checked (review of #3589)."""
+        words = [
+            0x27BDFFE0,                 # 0  addiu sp, sp, -32
+            0x03A0F021,                 # 1  addu  fp, sp, zero
+            0x03A2E823,                 # 2  subu  sp, sp, v0
+            0x0320F809,                 # 3  jalr  t9
+            0x00000000,                 # 4  nop
+            0x03C0E821,                 # 5  addu  sp, fp, zero
+            0x0320F809,                 # 6  jalr  t9
+            0x00000000,                 # 7  nop
+            0x03E00008,                 # 8  jr    ra
+            0x27BD0020,                 # 9  addiu sp, sp, 32
+        ]
+        self.assertEqual(self._walk(words), [[], [], []])
+        start = _WALK_BASE
+        elf = _WalkElf(words)
+        previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+        try:
+            codegen.GUEST_SP_ENTRIES.clear()
+            body = "\n".join(codegen.emit_function(
+                elf, start, [(start, start + 4 * len(words))], {start},
+                options=codegen.CodegenOptions(region_split_threshold=None)))
+            self.assertIn("s->r[29] = _sp_entry; return;", body)
+            self.assertNotIn("_sp_kept", body)
+            self.assertNotIn("_sp_load", body)
+            self.assertEqual(codegen.GUEST_SP_ENTRIES, set())
+        finally:
+            _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def _emit(self, words: list[int]) -> tuple[str, set[int]]:
+        start = _WALK_BASE
+        elf = _WalkElf(words)
+        previous_guest_entries = set(codegen.GUEST_SP_ENTRIES)
+        try:
+            codegen.GUEST_SP_ENTRIES.clear()
+            body = "\n".join(codegen.emit_function(
+                elf, start, [(start, start + 4 * len(words))], {start},
+                options=codegen.CodegenOptions(region_split_threshold=None)))
+            return body, set(codegen.GUEST_SP_ENTRIES)
+        finally:
+            _restore_set(codegen.GUEST_SP_ENTRIES, previous_guest_entries)
+
+    def test_the_issues_body_with_an_alloca_subu_keeps_the_restore(self):
+        """`subu sp, sp, v1` (or `sub`) where the issue has `addu`: an alloca's shape, so the
+        exit restores the entry $sp as before #3576, and nothing is checked."""
+        for name, write in (("subu", self._SUBU_SP_SP_V1), ("sub", 0x03A3E822)):
+            with self.subTest(name):
+                words = [
+                    0x27BDFFF0,         # 0 addiu sp, sp, -16
+                    0x27BD0010,         # 1 addiu sp, sp, 16
+                    0x03E00008,         # 2 jr    ra
+                    write,              # 3 subu  sp, sp, v1 or sub sp, sp, v1
+                ]
+                self.assertEqual(self._walk(words), [[], [], []])
+                body, guest = self._emit(words)
+                self.assertIn("s->r[29] = _sp_entry; return;", body)
+                self.assertNotIn("_sp_load", body)
+                self.assertEqual(guest, set())
+
+    def test_a_subu_of_a_register_known_negative_is_a_register_write(self):
+        """#3858: `subu sp, sp, t8` with t8 known to be negative moves $sp up, as the issue's
+        `addu` does, so the exit it reaches is the guest's and the subu is checked as a load
+        is. The walk knows t8 from `addiu`, from `lui`/`ori`, and through a move."""
+        subu_t8, subu_t9 = 0x03B8E823, 0x03B9E823   # subu sp, sp, t8 / t9
+        cases = {
+            "addiu": [0x2418FFA0, 0x00000000, subu_t8],             # addiu t8, zero, -0x60
+            "lui/ori": [0x3C18FFFF, 0x3718FFA0, subu_t8],           # lui t8; ori t8, t8, ..
+            "move": [0x2418FFA0, 0x0300C821, subu_t9],              # ..; addu t9, t8, zero
+            "sub": [0x2418FFA0, 0x00000000, 0x03B8E822],            # ..; sub sp, sp, t8
+        }
+        for name, (first, second, write) in cases.items():
+            with self.subTest(name):
+                words = [
+                    0x27BDFFF0,         # 0 addiu sp, sp, -16
+                    first,              # 1
+                    second,             # 2
+                    0x03E00008,         # 3 jr    ra
+                    write,              # 4 the subu, in the delay slot
+                ]
+                self.assertEqual(self._walk(words), [[3], [3], [4]])
+                body, guest = self._emit(words)
+                self.assertIn("if (s->r[29] < _sp_load || s->r[29] >= _sp_entry) {", body)
+                self.assertNotIn("s->r[29] = _sp_entry; return;", body)
+                self.assertEqual(guest, {_WALK_BASE})
+
+    def test_a_subu_of_a_register_not_known_negative_stays_an_alloca(self):
+        """#3858: a subu whose register the walk does not know to be negative on every path is
+        an alloca, as before: known positive, overwritten by a value the walk does not know,
+        negative on one path only, forgotten across a call, or $ra's, written by the link of
+        a `bal` that is no call. The walk runs, since the body starts a known value, and finds
+        no exit of the guest's, and nothing is checked."""
+        subu_t8, subu_ra = 0x03B8E823, 0x03BFE823             # subu sp, sp, t8 / ra
+        cases = {
+            "positive": ([0x24180060, 0x00000000, 0x00000000], subu_t8),  # addiu t8, zero, 0x60
+            "overwritten": ([0x2418FFA0, 0x8C980000, 0x00000000], subu_t8),  # ..; lw t8, 0(a0)
+            "one path": ([_beq_words(0, 3, 4, 0), 0x00000000, 0x2418FFA0], subu_t8),
+            "call": ([0x2418FFA0, 0x0320F809, 0x00000000], subu_t8),      # ..; jalr t9; nop
+            "link": ([0x241FFFA0, 0x04110001, 0x00000000], subu_ra),      # addiu ra; bal .+8
+        }
+        for name, (head, write) in cases.items():
+            with self.subTest(name):
+                words = [*head, 0x03E00008, write]                      # jr ra; the subu
+                exit_at = 3
+                self.assertEqual(self._walk(words), [[], [exit_at], []])
+                body, guest = self._emit(words)
+                self.assertNotIn("_sp_load", body)
+                self.assertNotIn("_sp_kept", body)
+                self.assertEqual(guest, set())
+
+    def test_a_subu_at_a_join_is_decided_on_every_path(self):
+        """#3858, review of #3873: a branch whose two paths join at the subu, in the slot of
+        `jr ra` or as a word before it. The subu raises $sp only when both paths give its
+        register the same negative value; when one gives a positive or unknown one it is an
+        alloca, whichever path the walk reaches the join by first (the fall-through comes first
+        from the worklist)."""
+        nop, jr_ra, subu_t8 = 0x00000000, 0x03E00008, 0x03B8E823
+        neg, pos, load = 0x2418FFA0, 0x24180060, 0x8C980000  # addiu t8, -0x60 / 0x60; lw t8
+        cases = {
+            "unknown when taken": (neg, load, False),
+            "positive when taken": (neg, pos, False),
+            "unknown on the fall-through": (load, neg, False),
+            "negative on both": (neg, neg, True),
+        }
+        forms = {
+            # beq t1, t2 to the taken path; the fall-through's t8; jr ra; subu sp, sp, t8;
+            # the taken path's t8; b to the jr.
+            "slot": (lambda fall, taken: [_beq_words(0, 5), nop, fall, jr_ra, subu_t8,
+                                          taken, _beq_words(6, 3, 0, 0), nop],
+                     3, [3, 8], 4),
+            # The same with the subu a word of its own before the jr, and the b to the subu.
+            "word": (lambda fall, taken: [_beq_words(0, 6), nop, fall, subu_t8, jr_ra, nop,
+                                          taken, _beq_words(7, 3, 0, 0), nop],
+                     4, [4, 9], 3),
+        }
+        for form, (build, exit_at, exits, write_at) in forms.items():
+            for name, (fall, taken, checked) in cases.items():
+                with self.subTest(form=form, case=name):
+                    words = build(fall, taken)
+                    self.assertEqual(self._walk(words), [
+                        [exit_at] if checked else [], exits, [write_at] if checked else []])
+                    body, entries = self._emit(words)
+                    self.assertEqual("_sp_load" in body, checked)
+                    self.assertEqual(entries, {_WALK_BASE} if checked else set())
+
+    def test_a_subu_in_a_slot_a_branch_also_reaches_is_decided_both_ways(self):
+        """#3858, review of #3873: the subu is the slot of `jalr t9` and the target of a later
+        branch. It is one address, checked or not as a whole, so it raises $sp only when t8
+        holds the same negative value both ways: run as the slot (before the call) and reached
+        by the branch (after it, which forgets t8 unless the body sets it again)."""
+        nop, jr_ra, jalr_t9, subu_t8 = 0x00000000, 0x03E00008, 0x0320F809, 0x03B8E823
+        neg = 0x2418FFA0                                       # addiu t8, zero, -0x60
+        cases = {
+            "forgotten by the call": ([neg, jalr_t9, subu_t8, _beq_words(3, 2, 4, 0), nop,
+                                       jr_ra, nop], [], [5], []),
+            "set again after it": ([neg, jalr_t9, subu_t8, neg, _beq_words(4, 2, 4, 0), nop,
+                                    jr_ra, nop], [6], [6], [2]),
+        }
+        for name, (words, guest, exits, foreign) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._walk(words), [guest, exits, foreign])
+                body, entries = self._emit(words)
+                self.assertEqual("_sp_load" in body, bool(foreign))
+                self.assertEqual(entries, {_WALK_BASE} if foreign else set())
+
+    def test_a_known_value_after_a_register_write_gives_the_contract_back(self):
+        """After a register write of $sp, a write of a known offset from the entry $sp gives
+        the contract back, as `move sp, reg` does: a reload of the saved $sp from the frame's
+        own slot (the #1935 free), or `addiu sp, fp, imm` with $fp known. The exit keeps its
+        restore (review of #3589 at 6cbb327, mutant R9)."""
+        reload = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0xAFDD0008,                 # 2 sw    sp, 8(fp)
+            0x03A2E821,                 # 3 addu  sp, sp, v0
+            0x0320F809,                 # 4 jalr  t9
+            0x00000000,                 # 5 nop
+            0x8FDD0008,                 # 6 lw    sp, 8(fp)
+            0x03E00008,                 # 7 jr    ra
+            0x27BD0020,                 # 8 addiu sp, sp, 32
+        ]
+        through_fp = [
+            0x27BDFFE0,                 # 0 addiu sp, sp, -32
+            0x03A0F021,                 # 1 addu  fp, sp, zero
+            0x03A2E821,                 # 2 addu  sp, sp, v0
+            0x27DD0000,                 # 3 addiu sp, fp, 0
+            0x03E00008,                 # 4 jr    ra
+            0x27BD0020,                 # 5 addiu sp, sp, 32
+        ]
+        for name, words, walk in (("reload", reload, [[], [7], [3]]),
+                                  ("through-fp", through_fp, [[], [4], [2]])):
+            with self.subTest(name):
+                self.assertEqual(self._walk(words), walk)
+                body, guest = self._emit(words)
+                self.assertIn("s->r[29] = _sp_entry; return;", body)
+                self.assertNotIn("sr_tail_note_exit", body)
+                self.assertEqual(guest, set())
 
 
 class _StraddlingRelocations:

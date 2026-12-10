@@ -45,8 +45,8 @@ your own, with its own provenance authority, see [docs/FORKING.md](docs/FORKING.
    or a deleted one the ledger lists under that rule, needs nothing more: the tool publishes it (or drops it) and
    stages the profile and the ledger. Adding or removing any other file is a new public path: the tool refuses it,
    so say so in the pull request and a maintainer admits it. The table below lists each refusal.
-7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by: <tool> (<model>)` line
-   per tool ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
+7. **Disclose AI help.** End each commit an AI tool helped produce with one `Assisted-by:` line per tool
+   ([how](docs/AI_USAGE.md#disclosing-ai-help-in-commits)), and say so in the pull request. If you work
    with an AI agent, point it at [AGENTS.md](AGENTS.md): its "Where to start" section is written for your agent.
 8. **Confirm your right to submit** by ticking the box in the pull request template
    ([Contribution rights](#contribution-rights)).
@@ -234,7 +234,7 @@ Signed-off-by: Real Name <email@example.com>
 - Use `git commit -s` to automatically append this line. Only the person who wrote a commit may sign it off, and no tool or agent adds one for anyone.
 - A pull request without sign-offs is not blocked for that reason; the maintainer may merge it. The same goes for a box you forgot to tick or a disclosure you left out: the maintainer asks in review instead of closing the pull request. Of these paperwork items, only borrowed code has a firm rule, because the license requires it: name where it came from, and it must be under a GPL-compatible license.
 - Neither the confirmation nor a sign-off is a copyright assignment—you retain ownership of your original contributions.
-- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by: <tool> (<model>)` line per tool; see [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits).
+- Disclose third-party source origins and AI-assisted generation separately in pull request descriptions. Commits that an AI tool helped produce end with one `Assisted-by:` line per tool, in the form [docs/AI_USAGE.md](docs/AI_USAGE.md#disclosing-ai-help-in-commits) describes.
 - For complete policy details and how to add sign-offs to your own open pull request, see [docs/DCO_POLICY.md](docs/DCO_POLICY.md).
 
 ## Development setup
@@ -316,8 +316,9 @@ mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 ```
 
 `contrib-check` uses changes since the merge base with `origin/main` and local edits to select
-gates. It skips staged and unstaged deletions when reading local status. A deletion in the
-committed diff can select gates that check the remaining files. The available gates include Ruff,
+gates. A deleted path, committed, staged or unstaged, selects gates like any other change; the
+gates themselves check only the files that remain. If Git cannot list the changes, the check stops
+with that error instead of running on an empty list. The available gates include Ruff,
 Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
 markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
 A changed C file that a vendored folder's
@@ -334,7 +335,10 @@ counts from that module's own start, so slow modules before it, or a machine bus
 builds, do not spend it. A module's output goes to temporary files, so a process it leaves behind
 cannot hold the step, and every process it started (the player, Make, the compiler) is stopped when
 it ends. A module that passes needs `unittest`'s closing `OK`; one whose process ends without it is
-a `FAIL` with its exit status and the last test it started. A module that takes longer than its
+a `FAIL` with its exit status and the last test it started. A module that ends with `OK` although
+no test of it is known to have run is a `SKIP`, not a `PASS`: every test skipped (the line gives the
+reasons), or `unittest` counted skips that its result lines do not account for and that could cover
+every test, so the gate cannot tell. A module that takes longer than its
 limit is stopped and reported as a `FAIL` naming `UNITTEST_TIME_LIMIT`, the module and the last test
 it started; no further module starts after it, and those left are listed as not started, so a hang
 costs one limit, not one per module. Ctrl+C, or `SIGTERM` (Ctrl+Break on Windows), stops the
@@ -346,6 +350,52 @@ shards are (one lane per 300 measured seconds at most). The modules that change 
 file's `separate` groups) then run afterwards, one at a time. Parallel lanes share your checkout and
 memory, so use them only when nothing else is running.
 
+Narrowing is opt-in, module by module. A module on the list in `NARROWABLE_MODULES`
+(`tools/contrib_check.py`; today `tools/test_build_truth.py` and `tools/test_player_package_route.py`)
+records a review of each of its test classes. When such a module is selected only because it names a
+changed file under `src/` or `tests/native/`, a class the review lets it drop is left out unless its
+own body names that file, it subclasses a class that runs, or it names one. Every other class runs:
+the ones the review keeps (they list or compile sources at run time), any class added since the
+review, and any dropped class whose run-time reads (a directory listing, a started process, a parsed
+data file, a call into another tool) no longer match what the review recorded.
+`TestNarrowableModuleReviews` fails in the last two cases until the review is brought up to date. A
+class that starts make still runs when the change touches a file a parse of the Makefile reads
+(`MAKE_PARSE_SOURCES`).
+
+A change to prose documents is narrowed the same way, by a separate list in the review
+(`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
+of the checkout and the pages directly in `docs/` (not `docs/cleanroom/` or any deeper folder): no
+build, package step or Makefile parse reads them, and `TestNarrowableModuleReviews` fails if a
+Makefile line other than an error message, a package notice or a listed third-party file becomes one.
+A class on that list is left out unless a string in its code names the changed page, it subclasses a
+class that runs, or it names one; a page named only in a comment selects the module as before, but
+then only the classes not on that list run. The player package route's build class is the one on
+that list there, so a change to `README.md` or a release page no longer rebuilds the player. A page
+never widens what a source change may leave out: when the change also touches a file under `src/` or
+`tests/native/`, a class on the document list stays out only if the source review lets that change
+drop it too, so a page beside a player source still rebuilds the player.
+
+Every module not on the list runs whole, and so does a listed module when it names the file outside
+a class, when it defines `load_tests`, when a module-level statement names a class that runs, when a
+class that runs is not plainly a `unittest.TestCase` (a mixin, or a base imported from another file),
+and when any other rule selects it (a changed tool, the test file itself, a data file or a document
+it reads that is not a prose document, or a tree it scans: `TREE_READER_TESTS`, even when that names
+one of its classes). Every selected module runs whole when the change adds, removes or renames a file
+under `src/` or `tests/native/`, committed or not, since a class that lists those trees would see the
+new set, and when the change touches any file that is neither under those trees nor a prose
+document (the Makefile, `mk/`, a tool or test helper, a fixture, this router), since a class left out
+could read it. The narrowed classes are printed with `NARROWED`, the module's own line says it ran
+only some classes, the summary line says which modules did, and `CONTRIB_WHOLE_MODULES=1` runs every
+selected module whole. Hosted CI runs every module whole.
+
+Ruff, the strict compile, markdownlint, the documentation-freshness lint, the core-purity gate and the
+publication gates do not depend on the test modules. They run while the Python step runs, except
+when a selected module edits tracked files (a `separate` group), since the publication audit reads
+the tracked tree; then they run after it. They also run in parallel with one another, but a run
+starts at most three heavy jobs at once by default: beside one lane of test modules, two of these
+gates; with no test module, three. Set `CONTRIB_GATE_JOBS` to choose how many of them run at once.
+However they finish, the summary lists each gate once, in the same order.
+
 What the Python step does not stop or catch:
 
 - On Linux and macOS a process that leaves its module's process group (`setsid`) keeps running, and a
@@ -356,6 +406,10 @@ What the Python step does not stop or catch:
 - The `OK` rule reads `unittest`'s output. A line that begins `Ran N tests in`, printed after the `OK`
   line, fails a module that passed; a test that prints a summary and `OK` of its own and then ends its
   process with `os._exit(0)` passes.
+- The `SKIP` rule reads `unittest`'s output too. A test whose every subtest skips counts as a test
+  that ran. A skip whose result line a process wrote into cannot be read; when the skipped tests
+  that were read and the skips that were not could together cover every test, the module is a `SKIP`
+  that says the gate cannot tell, even if an unread skip was a subtest's or a fixture's and a test ran.
 - Known from the code, not seen in a run: restoring a `SIGTERM` or `SIGBREAK` handler that was
   installed outside Python raises `TypeError`; a failure to stop a module's processes when the module
   ends normally is not reported; and on Linux and macOS that stop signals the module's process group
@@ -387,7 +441,7 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | --- | --- |
 | `PASS` | The gate ran and the change satisfies it. |
 | `FAIL` | The gate ran and the change does not satisfy it. This fails the target. |
-| `SKIP` | The tool is not installed in this environment. **Not a pass** — install it and re-run. |
+| `SKIP` | The tool is not installed in this environment, or no test of a selected test module is known to have run: every test skipped, or the gate could not tell (the line gives the reasons). **Not a pass** — install what is missing and re-run. |
 | `NOT_RUN` | Your change does not touch that surface. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 

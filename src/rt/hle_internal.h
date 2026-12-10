@@ -557,6 +557,7 @@ typedef struct {
     uint32_t dec_codec_type;
     uint8_t dec_at3_extradata[14];
     int channels;                 /* RIFF fmt channels (1..8) */
+    int outputChannels;           /* channels DecodeData writes: 1 after a MOut call, else 2 */
     int dec_channels;             /* bridge config (channels) at create time */
     int dec_align;                /* bridge config (bytesPerFrame) at create time */
     int decodeFailureReported;    /* one boundary diagnostic per stream failure */
@@ -1184,6 +1185,9 @@ extern int s_nfree_blocks;
 uint32_t alloc_block(uint32_t size);
 int partition_high_modelled(void);
 uint32_t alloc_block_high(uint32_t size);
+/* HighAligned (4) and LowAligned (3) blocks; `align` a power of two (PSP-KERNEL-PARTITION-001). */
+uint32_t alloc_block_high_aligned(uint32_t size, uint32_t align);
+uint32_t alloc_block_low_aligned(uint32_t size, uint32_t align);
 uint32_t block_addr(uint32_t uid);
 extern uint32_t g_sdk_version;
 uint32_t sreg_systemparam_int(uint32_t id);
@@ -1201,6 +1205,8 @@ int sreg_find_path(const char *path);
 void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
+/* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
+void sr_saves_claims_game_name(const char *game_name);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to
@@ -1490,6 +1496,11 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
+/* Whether growing one Memory Stick file from old_end to new_end bytes fits the card the capacity
+ * devctl reports (#3745): 1 it fits, 0 it does not, -1 the folder could not be read (named on
+ * stderr). Either out pointer may be NULL. */
+int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                            uint64_t *free_clusters);
 uint32_t io_async_complete_fd(uint32_t fd);
 void io_async_dispatch_tick(void);
 void hle_register_iofilemgr_handlers(void);
@@ -1550,6 +1561,12 @@ void hle_enhancement_speed_vblank(uint32_t vcount);
 extern GeCallback s_ge_cb[16];
 void ge_finish_callback(CpuState *s, uint32_t cbid, uint32_t finish_id, uint32_t user_arg);
 void ge_finish_release_owner(uint32_t owner);
+/* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
+ * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
+ * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
+ * while one runs (on any thread: a handler that blocks lets others run). */
+int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
+int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);
@@ -1696,6 +1713,9 @@ int sr_callback_find_in_table(uint32_t uid);
 void hle_register_osk_handlers(void);
 int sr_callback_table_unregister(uint32_t uid);
 void sr_ctrl_sample(void);
+#ifdef __3DS__
+void nk_lite_poll_pad(void);
+#endif
 /* Late pad sampling and its latency measure (hle_input.c, ace.h); host-side only. */
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;

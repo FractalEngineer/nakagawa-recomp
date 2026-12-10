@@ -52,6 +52,57 @@ static int cap_test_setenv(const char *name, const char *value) {
 #endif
 }
 
+/* ---- the game window's mode (#4001): sdl3vk_apply_window_mode, the step sdl3vk_init takes once
+ * the window exists, with SDL's fullscreen call recorded instead of made. A desktop host asks for
+ * fullscreen only when Settings > Fullscreen (SR_FULLSCREEN) is set and not 0; an Android host
+ * asks for it whatever the setting says, which SDL turns into immersive mode there. */
+static int  s_wm_calls;
+static bool s_wm_last;
+static bool SDLCALL wm_record_fullscreen(SDL_Window *window, bool on) {
+    (void)window;
+    s_wm_calls++;
+    s_wm_last = on;
+    return true;
+}
+
+static void profile_test_setenv(const char *name, const char *value);
+
+static int sdl3vk_window_mode_selftest(void) {
+    static const struct { int android; const char *value; int want; } cases[] = {
+        { 0, NULL, 0 }, { 0, "0", 0 }, { 0, "1", 1 }, { 0, "2", 1 },
+        { 1, NULL, 1 }, { 1, "0", 1 }, { 1, "1", 1 },
+    };
+    const char *saved = getenv("SR_FULLSCREEN");
+    char keep[64];
+    snprintf(keep, sizeof keep, "%s", saved ? saved : "");
+    SDL_Window *const saved_win = s_win;
+    const int saved_host = s_host_android;
+    int ok = 1;
+    s_set_window_fullscreen = wm_record_fullscreen;
+    s_win = NULL;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        profile_test_setenv("SR_FULLSCREEN", cases[i].value);
+        s_host_android = cases[i].android;
+        s_wm_calls = 0;
+        s_wm_last = false;
+        sdl3vk_apply_window_mode();
+        const int asked = s_wm_calls == 1 && s_wm_last;
+        if (asked != cases[i].want || s_wm_calls > 1) {
+            fprintf(stderr, "window_mode_selftest: %s host, SR_FULLSCREEN=%s: %d fullscreen "
+                            "call(s), want %s\n", cases[i].android ? "an Android" : "a desktop",
+                    cases[i].value ? cases[i].value : "(unset)", s_wm_calls,
+                    cases[i].want ? "one" : "none");
+            ok = 0;
+        }
+    }
+    s_set_window_fullscreen = SDL_SetWindowFullscreen;
+    s_host_android = saved_host;
+    s_win = saved_win;
+    profile_test_setenv("SR_FULLSCREEN", keep);
+    if (ok) printf("window_mode_selftest: OK\n");
+    return ok;
+}
+
 static void profile_test_setenv(const char *name, const char *value) {
 #ifdef _WIN32
     if (value && value[0]) {
@@ -1835,6 +1886,63 @@ static int cap_test_init_failed(void) {
     return status;
 }
 
+/* The display may sleep while the game is paused, minimised or in the background, and is kept
+ * awake in play (#3750): SDL's own screen-saver state after each change and each event pump. The
+ * offscreen video driver, so the cell needs no display; a video subsystem already started keeps
+ * its driver. Returns 1 when every check holds. */
+static int sdl3vk_display_awake_selftest(void) {
+    int ok = 1;
+    const char *driver = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    char saved[64];
+    (void)snprintf(saved, sizeof saved, "%s", driver ? driver : "");
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    const bool started = SDL_InitSubSystem(SDL_INIT_VIDEO);
+    (void)SDL_SetHint(SDL_HINT_VIDEO_DRIVER, saved[0] ? saved : NULL);
+    if (!started) {
+        fprintf(stderr, "display_awake_selftest: SDL video unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+#define AWAKE_CHECK(cond, what)                                                       \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "display_awake_selftest: %s\n", what);                    \
+            ok = 0;                                                                   \
+        }                                                                             \
+    } while (0)
+    /* In play the display is kept awake, even when the system's setting allowed sleep. */
+    (void)SDL_EnableScreenSaver();
+    int quit = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "in play, the display may still sleep");
+    sdl3vk_set_play_paused(1);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "paused, the display is still kept awake");
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "an event pump while paused kept the display awake");
+    sdl3vk_set_play_paused(0);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "back in play, the display may still sleep");
+    /* Minimised (sdl3vk_window_minimized, which a background event also sets): the next pump
+     * lets the display sleep, and the one after the restore keeps it awake again. The window
+     * is reported minimised through the selftest-build seam, since the host's own events (a
+     * foreground event on Windows among them) may clear the background flag at any pump. */
+#ifdef SR_VIDEOREC_SELFTEST
+    s_window_minimized_fault = 1;
+    poll_input(&quit);
+    AWAKE_CHECK(SDL_ScreenSaverEnabled(), "minimised, the display is still kept awake");
+    s_window_minimized_fault = 0;
+    poll_input(&quit);
+    AWAKE_CHECK(!SDL_ScreenSaverEnabled(), "restored, the display may still sleep");
+#endif
+#undef AWAKE_CHECK
+    s_play_paused = 0;
+    s_display_kept_awake = -1;
+    s_app_background = 0;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
+}
+
 /* Init unwind, repeated shutdown and re-init (#1377). A failure injected at each fallible step
  * of sdl3vk_init in turn must leave no Vulkan object, window or SDL subsystem alive and raise no
  * validation error (with validation on, vkDestroyDevice and vkDestroyInstance report any child
@@ -3447,6 +3555,12 @@ static int sdl3vk_capture_selftest_body(void) {
     profile_test_use_defaults();
     sdl3vk_reset_input_profile();
 
+    /* ---- the game window's mode (#4001); no Vulkan needed --------------------------- */
+    if (!sdl3vk_window_mode_selftest()) {
+        fprintf(stderr, "gpu capture selftest: window mode selftest failed\n");
+        return 1;
+    }
+
     /* ---- input profile mapping selftest (#357); no Vulkan needed ------------------- */
     if (!sdl3vk_input_profile_selftest()) {
         fprintf(stderr, "gpu capture selftest: input profile selftest failed\n");
@@ -3480,6 +3594,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */
     if (!sdl3vk_touch_controls_selftest()) {
         fprintf(stderr, "gpu capture selftest: touch controls selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the display may sleep unless the game is played (#3750); no Vulkan needed ---- */
+    if (!sdl3vk_display_awake_selftest()) {
+        fprintf(stderr, "gpu capture selftest: display awake selftest failed\n");
         return 1;
     }
 
@@ -3999,6 +4119,29 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "upscale: with the pass removed, the blit still read its image\n");
                 ok = 0;
             }
+            /* A shown image already the size of the window bypasses the pass. It is not
+             * an FSR refusal (#2150), and must not rebuild images or notify the preset. */
+            CapTestImage equal = {0};
+            const int ew = (int)s_swap_ext.width, eh = (int)s_swap_ext.height;
+            if (!cap_test_image_create(&equal, ew, eh) || !cap_test_image_upload(&equal)) {
+                fprintf(stderr, "upscale: equal-size source setup failed\n");
+                ok = 0;
+            } else {
+                const unsigned builds = fsr1_size_builds(s_test_fsr);
+                s_test_fsr_calls = 0;
+                sdl3vk_set_upscale_pass(test_fsr_pass);
+                memset(&s_last_blit, 0, sizeof(s_last_blit));
+                const int shown = sdl3vk_present_image_ex((void *)equal.img, ew, eh);
+                sdl3vk_set_upscale_pass(NULL);
+                if (shown != 1 || s_test_fsr_calls != 0 || fsr1_size_builds(s_test_fsr) != builds ||
+                    s_last_blit.src != equal.img || s_last_blit.sw != ew || s_last_blit.sh != eh ||
+                    s_last_blit.dw != ew || s_last_blit.dh != eh) {
+                    fprintf(stderr, "upscale: equal-size present did not bypass FSR 1\n");
+                    ok = 0;
+                }
+            }
+            (void)wait_all_present_frames();
+            cap_test_image_destroy(&equal);
         }
         fsr1_destroy(s_test_fsr);
         s_test_fsr = NULL;
@@ -4120,6 +4263,7 @@ static int sdl3vk_capture_selftest_body(void) {
              *   linear blit; integer is 2x, 960x544 at 20,28, nearest; FSR 1 fills 1000x566.
              * - 320x180 fits 317x180 at 1,0: a shrink, so every mode is one linear blit and
              *   FSR 1 is not asked (EASU does not shrink).
+             * - 480x272 copies the guest image at its own size: no filter and no FSR call.
              * - With the recording's pass unavailable (gui.c could not make it), the pass is
              *   asked once, gives nothing, and the picture is sharp's own. */
             enum { PASS_NONE, PASS_FSR, PASS_NULL };
@@ -4143,6 +4287,8 @@ static int sdl3vk_capture_selftest_body(void) {
                   SR_VIDEOREC_FILTER_LINEAR, 0 },
                 { "FSR 1 at 320x180", SDL3VK_SCALING_SHARP, PASS_FSR, 320, 180,
                   SR_VIDEOREC_FILTER_LINEAR, 0 },
+                { "FSR 1 at 480x272", SDL3VK_SCALING_SHARP, PASS_FSR, PSP_W, PSP_H,
+                  SR_VIDEOREC_FILTER_NONE, 0 },
                 { "FSR 1 at 1000x600", SDL3VK_SCALING_SHARP, PASS_FSR, CW, CH,
                   SR_VIDEOREC_FILTER_FSR1, 1 },
                 { "no FSR 1 pass at 1000x600", SDL3VK_SCALING_SHARP, PASS_NULL, CW, CH,

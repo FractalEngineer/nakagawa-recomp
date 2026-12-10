@@ -74,6 +74,7 @@ Each row is something you are about to do. Find yours and read what it points to
   records the schema history.
 - [`DEBUGGING.md`](DEBUGGING.md) — diagnostics and safe local troubleshooting.
 - [`PORTING.md`](PORTING.md) — generic title-manifest/code-generation boundaries.
+- [`PLATFORMS.md`](PLATFORMS.md) covers platform support tiers, the host contract and how to add a target.
 - [`PLATFORM_PORTABILITY.md`](PLATFORM_PORTABILITY.md) — portability plan.
 - [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) — Linux/WSL development commands and gate inventory (issue #306).
 - [`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md) — building and running the Android app (issue #360).
@@ -134,6 +135,9 @@ a target and what isn't built yet.
 - [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md) — scope, packaging and qualification
   guide for each release. Creating a tag or release needs the maintainer's
   explicit authorization in the current turn (`AGENTS.md` section 3).
+- [`RELEASE_NOTES_v0.1.0.md`](RELEASE_NOTES_v0.1.0.md) — draft notes for v0.1.0, which is not released;
+  the player stability policy entry is written, and the full release notes are tracked in
+  [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
 - [`RELEASE_NOTES_v0.0.4.md`](RELEASE_NOTES_v0.0.4.md) — the notes of the
   v0.0.4 release, the latest. `main` is the development version, toward v0.1.0.
 - [`RELEASE_NOTES_v0.0.3.md`](RELEASE_NOTES_v0.0.3.md) — the notes of the
@@ -241,6 +245,7 @@ Every substantial document carries one status.
 | `FAILURE_CODES.md` | CURRENT | Failure-code taxonomy: every emitted code by stage; `assets/failure_codes.json` is its machine-readable form |
 | `PORTING.md` | CURRENT | Title-manifest/codegen boundaries; second-title readiness record |
 | `TITLE_CODEGEN_PLAN.md` | CURRENT | Manifest-to-build ownership chain |
+| `PLATFORMS.md` | CURRENT | Platform support tiers, host contract and bring-up order |
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
 | `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory (issue #306) |
 | `ANDROID_DEVELOPMENT.md` | CURRENT | Android build, emulator run and status (issue #360) |
@@ -265,6 +270,7 @@ Every substantial document carries one status.
 | `NATIVE_UI_REGRESSION_MATRIX.md` | CURRENT | Authoritative capability disposition table plus the native slice functional checklist |
 | `NATIVE_PLAYER_IMPLEMENTATION_PROGRESS.md` | CURRENT | Native player implementation narrative and launch-path evidence; per-capability status is maintained in `NATIVE_UI_REGRESSION_MATRIX.md` |
 | `PREVIEW_RELEASE.md` | CURRENT | Release scope and qualification guide; tags and releases are maintainer-only |
+| `RELEASE_NOTES_v0.1.0.md` | DRAFT | Unreleased v0.1.0 notes: player stability policy; full release notes tracked in #2752 |
 | `RELEASE_NOTES_v0.0.4.md` | CURRENT | Notes of the v0.0.4 release |
 | `RELEASE_NOTES_v0.0.3.md` | HISTORICAL | Notes of the v0.0.3 release, kept as released |
 | `RELEASE_NOTES_v0.0.2.md` | HISTORICAL | Notes of the v0.0.2 release, kept as released |

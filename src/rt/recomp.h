@@ -307,6 +307,9 @@ extern uint8_t *g_mem;
 #define SR_LITE_VRAM_SIZE    0x00200000u
 #define SR_LITE_SCRATCH_BASE 0x00010000u
 #define SR_LITE_SCRATCH_SIZE 0x00004000u
+#ifndef SR_LITE_FLAT_IMAGE_BYTES
+#define SR_LITE_FLAT_IMAGE_BYTES 0u
+#endif
 
 /* A guest span may cross CPU VRAM views, but never a gap between windows. */
 static inline uint32_t sr_lite_window_remaining(uint32_t address) {
@@ -315,6 +318,10 @@ static inline uint32_t sr_lite_window_remaining(uint32_t address) {
         return SR_RAM_BASE + SR_GUEST_RAM_SIZE - phys;
     if (phys >= SR_VRAM_CPU_BASE && phys < SR_VRAM_CPU_END)
         return SR_VRAM_CPU_END - phys;
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return SR_LITE_FLAT_IMAGE_BYTES - phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return SR_LITE_SCRATCH_BASE + SR_LITE_SCRATCH_SIZE - phys;
     return 0u;
@@ -399,6 +406,12 @@ static inline uint8_t *sr_host_address(uint32_t address) {
         return g_mem + (phys - SR_RAM_BASE);
     if (sr_vram_cpu_aperture(phys))
         return g_mem + SR_GUEST_RAM_SIZE + (sr_vram_cpu_address(phys) - SR_VRAM_CPU_BASE);
+#if SR_LITE_FLAT_IMAGE_BYTES > 0
+    /* The low flat image uses the same address for its scratch intersection as
+     * the full arena does. The layout generator never splits the scratchpad. */
+    if (phys < SR_LITE_FLAT_IMAGE_BYTES)
+        return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + phys;
+#endif
     if (phys - SR_LITE_SCRATCH_BASE < SR_LITE_SCRATCH_SIZE)
         return g_mem + SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + (phys - SR_LITE_SCRATCH_BASE);
     fprintf(stderr, "LITE_GUEST_ADDRESS_OUT_OF_RANGE addr=0x%08" PRIx32 "\n", address);
@@ -618,7 +631,14 @@ extern void sr_oor(uint32_t a, uint32_t v, int store);   /* records out-of-range
 /* SR_HEAP_WATCH tracks allocator-owned free headers dynamically, so diagnostics survive
  * allocation-layout changes. The branch stays cold in normal runs; bulk native copy/clear
  * fast paths call sr_heap_note_bulk_write explicitly because they bypass MEM_W*. */
-extern int g_sr_heap_watch;
+extern int g_sr_heap_watch_storage;  /* read as g_sr_heap_watch */
+/* A store instrument's state (debug.h, #3978): read by a name that is not an lvalue and
+ * written only by its setter, which notes the heap watch's armed bit. */
+#define g_sr_heap_watch ((int)g_sr_heap_watch_storage)
+static inline void sr_set_heap_watch(int value) {
+    g_sr_heap_watch_storage = value;
+    sr_store_armed_note(SR_STORE_ARMED_HEAP_WATCH, value != 0);
+}
 extern int g_sr_metadata_watch;
 extern int g_hle_depth;
 extern CpuState *s_cpu;
@@ -1079,10 +1099,9 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
  * instrumentation armed is a plain host access, small enough to inline; everything else
  * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
+/* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
-    return !(g_sr_store_context_pc | (uint32_t)g_sr_last_writer_enabled |
-             (uint32_t)g_sr_mem_watch_count | (uint32_t)g_sr_heap_watch |
-             (uint32_t)SR_WATCH_ACTIVE());
+    return sr_store_armed() == 0u;
 }
 static inline uint8_t sr_r8(uint32_t a) {
     const uint32_t o = sr_ram_offset(a);
@@ -1219,8 +1238,8 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
  * that stay valid for the life of the process. False, and private memory as always, when memory
  * is already set up or the arena does not fit. recomp.c neither knows nor asks where it is from. */
 #ifdef SR_LITE_COMPACT_MEMORY
-/* Packed host backing, in RAM / eDRAM / scratchpad order. */
-#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE)
+/* Packed host backing in RAM / eDRAM / scratchpad / optional flat-image order. */
+#define SR_GUEST_ARENA_SIZE (SR_GUEST_RAM_SIZE + SR_LITE_VRAM_SIZE + SR_LITE_SCRATCH_SIZE + SR_LITE_FLAT_IMAGE_BYTES)
 #else
 #define SR_GUEST_ARENA_SIZE 0x0c000000u
 #endif
@@ -1256,6 +1275,11 @@ void     sr_swr_pc(uint32_t addr, uint32_t rtv, uint32_t pc);
 void     sr_break(CpuState *s, uint32_t code, uint32_t pc);
 void     sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc);
 uint32_t sr_bitrev(uint32_t x);
+/* The renderer notices of an inline data-cache `cache` instruction (#3754), defined in
+ * hle_cache_dma.c beside the sceKernelDcache* handlers that give the same notices. */
+#define SR_DCACHE_LINE_BYTES 64u
+void     sr_dcache_line_notify_gpu(uint32_t addr);
+void     sr_dcache_all_notify_gpu(void);
 
 /* Fired-patch report (#1274), defined in title_config.c and declared in title_config.h
  * too: generated code calls it where a codegen temporary compatibility patch applies. */
@@ -1525,6 +1549,15 @@ uint32_t sr_register_count(void);  /* number of sr_register() calls performed so
  * in src/rt/stale_code.h (SR_STALE_DETECT, checked at cache-invalidate time,
  * never on this path), so enabling detection cannot slow dispatch itself. */
 RecompFn sr_lookup(uint32_t addr);
+/* The generation of the tables sr_lookup reads (#3986). Every change that can take away or
+ * replace a body it found calls sr_code_tables_changed, which advances it, so a body cached
+ * under an older generation is never returned again: a registration (sr_register, which may
+ * replace a body), a span reset (sr_exec_span_reset), and a runtime-placed module bound,
+ * unbound or reset (its binding takes its range from every static body). Registering a span
+ * only adds ownership, and sr_lookup caches only bodies it found, so it advances nothing.
+ * Defined in guest_interp.c. */
+extern atomic_int_least32_t sr_code_generation;
+void sr_code_tables_changed(void);
 
 /* Guest function names from tools/codegen.py --symbol-map (names and addresses only). The
  * generated sr_register_all() hands over one table sorted by address; size 0 means only the
@@ -1696,6 +1729,13 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */
 void sr_enhancement_register_updates(const volatile uint32_t *counter);
+/* From generated sr_register_all() once, before the package's data is applied, when a timing
+ * package (category timing_frame_presentation) is built in and SR_EXPERIMENTAL_60HZ=1 turns it on
+ * (#3946). It sets g_timing_package_on (ace.h), stamps the flight bundle's runtime.enhancements
+ * with "timing": "<package_id>" and writes BOOT_EVENT phase=timing_active package=<package_id>,
+ * so evidence policy sees the rewritten logic whether or not the launch line asks for Ace and
+ * whether or not the build records its timing identity. package_id is the package's validated id. */
+void sr_timing_package_activate(const char *package_id);
 /* From generated code at the update boundary, right after the count advances (section 9.5), only
  * while SR_EXPERIMENTAL_60HZ=1. Unless the run's SR_ACE line asks for pad=late it returns at
  * once. With pad=late it measures the update and may hold the calling thread in a delay until shortly before the
@@ -1870,8 +1910,12 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
- * import under it and the interpreter must return with that fatal flow, else 0 (#2196). */
-int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc);
+ * import under it, or the call ended in a fatal flow, and the interpreter must return with
+ * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
+ * the unwind abandoned (the interpreter returns at once, running nothing more); else 0
+ * (#2196). `checked` is the interpreter's word that its own invoker honours such an unwind:
+ * the run is a TAIL step or a call a checked generated site began. */
+int      dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked);
 /* Set only by the COSIM guest lane (domain_mode.c): its refused import unwinds through
  * dispatch_call_checked, dispatch_call_continue, dispatch_call_interp, dispatch_tail_step
  * and dispatch instead of ending the run. */
@@ -1991,6 +2035,11 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc);
 int sr_aot_return_boundary_end(CpuState *s);
+/* A computed TAIL transfer (dispatch_tail_step) onto the resume PC of the innermost live call
+ * that has it, before any dispatch-owned call, with $sp exactly that call's entry $sp: that
+ * call's return. Latches the target on the top call, whose end check unwinds to it, and
+ * returns 1; otherwise 0, and the transfer is dispatched as usual. */
+int sr_aot_return_boundary_capture_tail_return(CpuState *s, uint32_t target);
 /* How many guest returns past their caller the runtime has unwound (#1034). */
 uint64_t sr_aot_return_unwind_count(void);
 void sr_aot_return_boundaries_reset(void);
@@ -2192,8 +2241,13 @@ static inline void sr_resume_unpark(CpuState *s) {
  * guest out of frames the chain entered before it, so its record releases them
  * (SR_TAIL_RELEASES) with a bound, `release_sp`: a load below where $sp was (a switch) leaves
  * every frame, and one at or above the body's entry $sp leaves those whose restore is at or
- * below the $sp it loaded. A load that stays inside an earlier body's frame, such as an
- * alloca free in a piece of it, keeps that body's restore. At the load, a switch to a stack
+ * below the $sp it loaded. A write of $sp from two other registers gets the same verdict as a
+ * load. One that moves $sp by a register (`addu sp, sp, reg`) leaves only at or above the
+ * entry SP, as eh_return's `addu sp, sp, v1` does (#3576), with the $sp it landed on as the
+ * bound; moving down, an alloca by a negative size, it stays. An alloca's
+ * `subu sp, sp, reg` is an ordinary frame adjustment and keeps the restore. A load that
+ * stays inside an earlier body's frame, such as an alloca free in a piece of it, keeps that
+ * body's restore. At the load, a switch to a stack
  * that itself lies inside that frame (a coroutine stack in a caller's locals) looks the same,
  * so it also keeps the restore, and the chain ends at that body's entry SP instead of on the
  * switched stack; that case stays open (#1935). A voided restore is no longer the
@@ -2202,7 +2256,9 @@ static inline void sr_resume_unpark(CpuState *s) {
  * invoker clears it, since the body's caller is then native code that goes on in its own
  * frame (#1935).
  *
- * A transfer to a computed target is one dispatch (dispatch_tail_step). The direct transfers
+ * A transfer to a computed target is one dispatch (dispatch_tail_step), except a jump onto the
+ * resume PC of a live linked call at exactly that call's entry $sp: that is the call's return,
+ * and it ends the drain (sr_aot_return_boundary_capture_tail_return). The direct transfers
  * that follow it used to nest inside that dispatch, so the step drains them itself
  * (sr_tail_drain_segment): exception and ERET flow they raise is handled by the step's own
  * dispatch, at the SP the nested model had there. The step hands only the next computed
@@ -2378,6 +2434,19 @@ extern uint32_t g_ge_stall_addr;
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
 int ge_take_signal_fault(char *detail, size_t size);
+/* A SIGNAL HANDLER_SUSPEND (0x01) or HANDLER_CONTINUE (0x02) the run met while its list had a
+ * signal callback (g_ge_signal_handler != 0): the SIGNAL's 16-bit argument, the behaviour and
+ * the address of the word after the END that follows it. The run does not call the guest: it
+ * queues these, up to GE_SIGNAL_DISPATCH_MAX a run, and the caller makes the calls once the run
+ * has returned (hle_ge.c ge_list_run). A HANDLER_SUSPEND, or the dispatch that fills the queue,
+ * stops the run at the word after its END, as a stall does; the run resumes there. */
+enum { GE_SIGNAL_DISPATCH_MAX = 8 };
+typedef struct {
+    uint32_t id, behaviour, after_end;
+} GeSignalDispatch;
+/* Move the dispatches the last run queued into out[] (at most `max`) and return how many;
+ * *suspended is 1 when the run stopped after one of them rather than at a stall or its END. */
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended);
 /* Diagnostic counters the watchdog and statistics reports print (hle.c). The GE ones
  * are kept by ge.c, the MPEG ones by mpeg.c. */
 extern uint32_t g_frame_prims;
@@ -2397,11 +2466,14 @@ uint32_t ge_framebuffer(void);
  * which is indistinguishable from a stored GE_NOP word. */
 uint32_t ge_get_cmd(uint32_t cmd);
 
-/* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the
- * explicit offscreen sink; gui_present is called from sceDisplaySetFrameBuf to accept a frame,
- * pump messages, and sample live input on interactive routes. */
-#define SR_APP_TITLE "Nakagawa Recomp"   /* canonical window caption; see also gpu_sdl3vk/sdl3vk.c */
-/* Window caption for the running game: "Nakagawa Recomp - <game title>". The launcher hands the
+/* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
+ * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
+ * NK_APP_NAME, this build's display name (#3395), comes from nk_platform.h's identity block alone. */
+#define NK_PLATFORM_IDENTITY_ONLY 1
+#include "../core/nk_platform.h"
+#undef NK_PLATFORM_IDENTITY_ONLY
+#define SR_APP_TITLE NK_APP_NAME  /* the window caption of a run with no game title */
+/* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it
  * into a safe caption. No game names live here: with no title, or one that sanitises to nothing,
  * the caption is the plain SR_APP_TITLE. */
@@ -2754,7 +2826,24 @@ static inline void sr_host_stack_window_clear(void) {
     sr_host_stack_window.span = 0;
 }
 extern atomic_int_least32_t sr_timeslice;
+extern atomic_int_least32_t sr_preempt_due;  /* the preemption timer's edge; see below */
 void sr_yield(CpuState *s);
+#ifndef __cplusplus
+/* One yield point's count of the slice; nonzero when the point must enter sr_yield (#3983).
+ *
+ * Only the runtime thread runs guest code, so only it counts: a relaxed load and store do it
+ * with plain instructions, where a locked read-modify-write cost a lock prefix on x86-64, a
+ * helper call per yield point on arm64 (outline atomics) and a retry loop without LSE. The
+ * count reaches zero at exactly the yield point it did then. The one writer from another
+ * thread, the preemption timer (sched_preempt_timer_check), stores 1 to end the slice and
+ * raises sr_preempt_due with it; a racing count can overwrite the 1 but not the flag, which
+ * sr_yield lowers on entry, so the timer's edge still reaches the next yield point. */
+static inline int sr_slice_tick(void) {
+    const int32_t left = (int32_t)atomic_load_explicit(&sr_timeslice, memory_order_relaxed) - 1;
+    atomic_store_explicit(&sr_timeslice, left, memory_order_relaxed);
+    return left <= 0 || atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) != 0;
+}
+#endif
 /* Returns 1 if the host wall-clock has crossed the vblank quantum since the last vblank
  * delivery. Defined in sched.c; safe to call from anywhere reactive. Used by SR_YIELD to
  * force a premature slice expiry when the recomp-emitted yield cadence is too sparse to
@@ -2813,7 +2902,7 @@ uint64_t sr_profile_test_lookup_drops(void);
  * the entered body's own entry SR_YIELD counts the block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2826,7 +2915,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(target_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (target_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_yield(s); \
@@ -2841,7 +2930,7 @@ uint64_t sr_profile_test_lookup_drops(void);
         sr_profile_block(site_pc); \
     } \
     if (__builtin_expect(sr_sched_on, 1)) { \
-        if (atomic_fetch_sub_explicit(&sr_timeslice, 1, memory_order_relaxed) <= 1) { \
+        if (sr_slice_tick()) { \
             (s)->pc = (site_pc); \
             SR_VERIFY_NOTE_YIELD(); \
             sr_resume_park((s), (body), (resume_pc), (kind), (sp_entry)); \
@@ -2975,6 +3064,12 @@ int      sr_thread_has_pending_callbacks(uint32_t thread_uid);
 int      sr_thread_dispatch_callbacks(void);
 int      sr_vblank_dispatch_registered(void);
 void     sr_vblank_tick(void);
+#if defined(__3DS__) || defined(SR_HLE_THREAD_SELFTEST)
+/* Exact software scanout observation within the current VBLANK service batch. */
+int      sched_scanout_batch_clean(void);
+void     sched_scanout_mark_clean(void);
+void     sched_scanout_invalidate(void);
+#endif
 /* The buttons of the newest pad sample (hle_input.c): the state latched at the last VBLANK,
  * which every sample the guest reads until the next one carries, unless late pad sampling
  * (ace.h, pad=late) has refreshed that sample since (ctrl_refresh_newest). The cheats read it at
@@ -3229,6 +3324,9 @@ int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out
  * arena's free-range table is sized from it. */
 #define SR_SCHED_ARENA_HIGH_BLOCK_MAX 256
 int      sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_out);
+/* The same, the block's low address rounded down to `align` (a power of two; 1 for none). */
+int      sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
+                                            uint32_t *base_out);
 void     sched_partition_release_high(uint32_t base, uint32_t size);
 /* Whether an address inside the thread-stack arena is free there; *end_out bounds the answer. */
 int      sched_stack_arena_free_at(uint32_t addr, uint32_t *end_out);

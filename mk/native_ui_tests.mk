@@ -42,8 +42,10 @@ endef
 
 # Check for updates: answers from a fake transport and the recorded Releases API fixture,
 # never the internet (AGENTS.md section 5). Runs from the repository root for the fixture.
-# It signs with a TEST-ONLY key of its own and, when the build embeds the update-signing
-# key, checks that the embedded key reads back.
+# It signs with TEST-ONLY keys of its own (NK_SIG_TEST_SIGNER compiles in the TEST-ONLY
+# SLH-DSA signer; nk_sig.c alone is built at -O2, which keeps its signing to seconds)
+# and, when the build embeds the update-signing keys, checks that the embedded keys
+# read back.
 # Discord status (#2259): the protocol on a fake transport, and on Windows a fake pipe
 # server of its own (a test-only pipe name). It never opens Discord's own pipes.
 define DISCORD_PRESENCE_TEST_BIN_CMD
@@ -52,7 +54,8 @@ $(CC) $(NC_CFLAGS_PLAYER) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_P
 endef
 
 define UPDATE_CHECK_TEST_BIN_CMD
-$(CC) $(NC_CFLAGS_PLAYER) -Ithird_party/monocypher $(NK_UPDATE_KEY_DEFS) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/update_check.c $(UPDATE_SIG_SRCS) \
+$(CC) $(NC_CFLAGS_CORE) -O2 -DNK_SIG_TEST_SIGNER -Ithird_party/monocypher -c src/core/nk_sig.c -o $(BUILD_ROOT)/nk_sig_test_signer.o
+	$(CC) $(NC_CFLAGS_PLAYER) -DNK_SIG_TEST_SIGNER -Ithird_party/monocypher $(NK_UPDATE_KEY_DEFS) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_PLAYER) src/player/package_builder.c src/player/update_check.c $(BUILD_ROOT)/nk_sig_test_signer.o $(filter-out src/core/nk_sig.c,$(UPDATE_SIG_SRCS)) \
 	tests/native/native_test_isolation.c tests/native/test_update_check.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_update_check$(EXE_EXT)
 endef
 
@@ -166,12 +169,16 @@ clay-layout-selftest:
 	$(BUILD_DIR)/clay_layout_selftest$(EXE_EXT)
 
 # nk_ed25519_verify (src/core/nk_sig.c) on the vendored Monocypher Ed25519 check,
-# against the RFC 8032 section 7.1 vectors, and nk_minisign_verify against real
-# minisign output made with a TEST-ONLY key. The player's update check links both.
+# against the RFC 8032 section 7.1 vectors, nk_minisign_verify against real minisign
+# output made with a TEST-ONLY key, nk_slhdsa_sha2_128s_verify against NIST's ACVP
+# SLH-DSA vectors, and nk_minisign2_verify on minisign 2 signatures of a TEST-ONLY key.
+# The player's update check links all of them. NK_SIG_TEST_SIGNER compiles in the
+# TEST-ONLY SLH-DSA signer the vectors are regenerated with (never in the player); -O2
+# keeps its signing to seconds.
 ED25519_VERIFY_SELFTEST_SRCS := src/core/nk_sig.c third_party/monocypher/monocypher.c \
 	third_party/monocypher/monocypher-ed25519.c tests/native/test_nk_sig.c
 define ED25519_VERIFY_SELFTEST_CMD
-	$(CC) -std=c99 -Wall -Wextra -Isrc/core -Ithird_party/monocypher $(ED25519_VERIFY_SELFTEST_SRCS) \
+	$(CC) -std=c99 -Wall -Wextra -O2 -DNK_SIG_TEST_SIGNER -Isrc/core -Ithird_party/monocypher $(ED25519_VERIFY_SELFTEST_SRCS) \
 		-o $(BUILD_ROOT)/test_nk_sig$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_nk_sig$(EXE_EXT)
 endef
@@ -205,6 +212,7 @@ endef
 # TCP client against an in-process 127.0.0.1 loopback relay server (no internet).
 RELAY_CLIENT_SELFTEST_SRCS := src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay_client.c
 RELAY_CLIENT_SELFTEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
+DISC_EXPAND_THREAD_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
 define RELAY_CLIENT_SELFTEST_CMD
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -Isrc/core $(RELAY_CLIENT_SELFTEST_SRCS) \
 		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_relay_client$(EXE_EXT)
@@ -617,7 +625,9 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 	$(BUILD_ROOT_RUN)/test_manifest_parser$(EXE_EXT) --check
 	$(CC) $(NC_CFLAGS_CORE) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) \
 		tests/native/native_test_isolation.c tests/native/test_launch_resolution.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_launch_resolution$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT)
+	$(BUILD_ROOT_RUN)/test_launch_resolution$(EXE_EXT); rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP test_launch_resolution (exit 77: a leg NOT_RUN on this host; each is named above)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL test_launch_resolution (exit $$rc)"; exit $$rc; fi
 	$(call NK_NICKNAME_SELFTEST_CMD)
 	$(call NK_CHEATS_SELFTEST_CMD)
 	$(call PLAYER_STATE_TEST_BIN_CMD)
@@ -646,7 +656,7 @@ native-core-tests: cpu-lle-selftest domain-mode-selftest nkstate-selftest native
 		tests/native/native_test_isolation.c tests/native/test_xb_parser.c $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_xb_parser$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_xb_parser$(EXE_EXT)
 	$(CC) $(NC_CFLAGS_CORE) -Werror $(LIBCHDR_INC) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) $(PLAYER_CHD_SRCS) \
-		tests/native/native_test_isolation.c tests/native/test_disc_expand.c $(LIBCHDR_LIB) $(PLAYER_PLATFORM_LIBS) $(DISC_EXPAND_WRAP_MALLOC) -o $(BUILD_ROOT)/test_disc_expand$(EXE_EXT)
+		tests/native/native_test_isolation.c tests/native/test_disc_expand.c $(LIBCHDR_LIB) $(PLAYER_PLATFORM_LIBS) $(DISC_EXPAND_THREAD_LIBS) $(DISC_EXPAND_WRAP_MALLOC) -o $(BUILD_ROOT)/test_disc_expand$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_disc_expand$(EXE_EXT); rc=$$?; \
 	if [ $$rc -eq 77 ]; then echo "SKIP test_disc_expand link case (exit 77; the reason is printed above)"; \
 	elif [ $$rc -ne 0 ]; then echo "FAIL test_disc_expand (exit $$rc)"; exit $$rc; fi
@@ -723,7 +733,7 @@ ifneq ($(strip $(FUZZ_SAN_FLAGS)),)
 	@$(call nk_mkdir,$(BUILD_ROOT)/disc-expand-ubsan)
 	$(foreach s,$(LIBCHDR_SRCS),$(CC) $(LIBCHDR_CFLAGS) $(DISC_EXPAND_UBSAN_FLAGS) -c $(s) -o $(BUILD_ROOT)/disc-expand-ubsan/$(notdir $(s:.c=.o))$(NEWLINE))
 	$(CC) $(NC_CFLAGS_CORE) -Werror $(DISC_EXPAND_UBSAN_FLAGS) $(LIBCHDR_INC) -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(NC_OBJS_CORE) $(PLAYER_CHD_SRCS) \
-		tests/native/native_test_isolation.c tests/native/test_disc_expand.c $(BUILD_ROOT)/disc-expand-ubsan/*.o $(PLAYER_PLATFORM_LIBS) $(DISC_EXPAND_WRAP_MALLOC) \
+		tests/native/native_test_isolation.c tests/native/test_disc_expand.c $(BUILD_ROOT)/disc-expand-ubsan/*.o $(PLAYER_PLATFORM_LIBS) $(DISC_EXPAND_THREAD_LIBS) $(DISC_EXPAND_WRAP_MALLOC) \
 		-o $(BUILD_ROOT)/test_disc_expand_ubsan$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_disc_expand_ubsan$(EXE_EXT)
 endif

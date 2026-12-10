@@ -8,7 +8,10 @@ the two showcase demos without a screen. To play a game you own, start with
 
 ## Prerequisites
 
-Everything a new Windows machine needs, in one list. The versions are floors; the
+**Using the release ZIP?** It carries the build tools, so you need only item 1 and item 7 of this list. Go to
+[Install, update and uninstall](#install-update-and-uninstall-windows).
+
+Everything a new Windows machine needs to build from source, in one list. The versions are floors; the
 [supported baseline](#supported-development-baseline) says what is tested.
 
 1. **Windows 11 x64** with a Vulkan-capable GPU and its current graphics driver. The player loads the
@@ -212,7 +215,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`.
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Every game's saves are on one shared Memory
+  Stick in the `saves` folder, as on a PSP: [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -301,6 +305,62 @@ Two known limits:
   the earlier layout and the `Nakagawa` folder goes unused, until you move the earlier folders away
   with the steps above. The library screen names both folders while this lasts.
 
+### Your saves: the shared Memory Stick
+
+A built game starts on one Memory Stick that every game shares, as on a PSP: `saves/Memory Stick`
+in the data folder ([#2744](https://github.com/Jstar269/nakagawa-recomp/issues/2744)). The `saves`
+folder holds:
+
+| In `saves/` | What it is |
+| --- | --- |
+| `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds every game's saves |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.3. Nakagawa copies from them once and never changes or deletes them, so an older player still reads them |
+| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
+| `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
+| `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
+
+**One game at a time.** A game holds the stick while it runs. Starting another game, from this or
+another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
+that is running: close it, then start the other. While a game runs, the Saves page does not change
+the stick either.
+
+**The first start moves your saves.** The first time a built game starts, Nakagawa copies the saves
+from the old per-game folders onto the shared stick before the game starts. The start screen shows
+"Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops
+after the save being copied and goes back to the library; the next start carries on from there,
+and so does the next start after a crash. The old folders are only read, and they stay your saves
+until the move finishes, so when one changed in between (an older player saved into it, say), the
+next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and moves
+the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
+move finishes, the game starts, and from then on each game's Saves page works on its saves on the
+shared stick. When two old folders held different versions of one save, the library says once which
+copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
+
+**Start without these saves.** When old folders cannot be read, or change while the move is being
+planned or copied, the game does not start, and the card (`SAVES_NOT_MOVED`) names the folders.
+**Start without these saves** moves the rest and leaves those folders as they are. You can bring their saves
+in later with **Bring in** on the game's Saves page, which copies a save from the game's old folder
+and never overwrites one: when the stick already has a different version, the stick's stays and the
+old folder's goes to `Kept copies`.
+
+**Before you go back to an older player.** An older player (v0.0.3 or earlier) does not know the
+shared stick and reads only the per-game folders, which hold your saves as they were before the
+move. To carry on from a newer save there, close Nakagawa and copy that game's save folders from
+`saves/Memory Stick/PSP/SAVEDATA` into the game's own folder, `saves/<DISC_ID>/PSP/SAVEDATA`. When
+you come back, **Bring in** offers what the older player saved since.
+
+**`SR_MEMSTICK` still wins.** A Memory Stick folder named with `SR_MEMSTICK` in the environment
+Nakagawa starts with is used as it is: no
+move, no lock and no shared stick, and a folder that cannot be written is refused rather than
+replaced by the shared stick.
+
+**Android keeps each game's own folder for now.** On Android the game runs in an app process of
+its own. The shared stick's lock stays in the launcher's process, which Android may end while
+the game is still playing. So that a Saves action or a second launcher never writes the stick
+under a running game, an Android launch keeps the game's own folder, `saves/<DISC_ID>`, as
+before. The log names this once with `SHARED_STICK_DEFERRED`. The shared stick comes to Android
+when the lock can be handed to the game's process.
+
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
@@ -366,10 +426,10 @@ are done with it.
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
   managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
   record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
-  with a portable marker, the keep list matches the names `data` and `portable.txt` exactly. It uses the same
-  exact names in a regular `bin.old` directory. The player can use other capitalizations on case-insensitive
-  Windows filesystems. If `--dry-run` lists portable data for removal, move it out of the install folder or back
-  it up before uninstalling. The install marker stays when any of those entries are kept.
+  with a portable marker, the uninstaller keeps `data` and `portable.txt`. It also keeps entries with those
+  names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
+  without regard to letter case. On Linux the names must match exactly. The install marker stays when any
+  portable entries are kept.
 
 **What stays after an uninstall, and how to remove it.** The table shows the default Windows layout under
 `%LOCALAPPDATA%\Nakagawa`. In portable mode or with `--user-data-root`, the chosen folder is the data root
@@ -380,13 +440,30 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | --- | --- | --- |
 | `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
-| `saves/` | each game's Memory Stick folder | **Remove from library** keeps it unless you tick the saves (it backs them up first); otherwise delete the folder by hand |
+| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
+
+Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
+since the last automatic backup. On the shared Memory Stick these are only this game's saves,
+the ones **Back up** on that page takes, so another game's saves never start or fill one.
+**Settings > Game > Auto save backups** keeps five versions per game by
+default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
+automatic backups. Only **Before play**
+backups count toward this limit. To recover an older version, open the game's **Saves** page,
+find the backup in the list and choose **Restore**. If a backup fails, the game still starts
+and the Library shows a notice. A developer launch using a different Memory Stick folder
+uses its own saves and skips the automatic backup. If that folder holds files and automatic
+backups are enabled, the developer log records `SAVE_BACKUP_SKIPPED`.
 
 Your disc images on your own drives are never touched. To remove everything Nakagawa ever wrote, uninstall the
 program as above and then delete `%LOCALAPPDATA%\Nakagawa`. Factory reset leaves a `-backup-<time>` copy of each
 folder it moved, and those are yours to delete.
+Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
+data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,
+the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_UNVERIFIED_ROOT` and leaves the
+folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
+`--user-data-root` set to a new empty folder.
 
 **Saves and a real PSP.** Saves made in Nakagawa load in Nakagawa and in PPSSPP, but they are not in the form a
 real PSP reads. Don't copy them over the save folder on your PSP's Memory Stick. Before you copy anything onto that
@@ -494,9 +571,9 @@ player and your own game.
 ## Linux headless showcase
 
 Linux can build and run the two source-owned showcase packages through the runtime.
-The route needs GCC, GNU Make, Python 3.15 (3.14 is also accepted), CMake, Ninja, `libvulkan-dev`, SDL3 3.4.20,
+The route needs GCC, GNU Make, Python 3.15 (3.14 is also accepted), CMake, Ninja, `libvulkan-dev`, SDL3 3.4.22,
 and PSPDEV v20261101 installed at `/usr/local/pspdev`. CI builds SDL3 from its pinned
-3.4.20 release commit and verifies the PSPDEV archive against
+3.4.22 release commit and verifies the PSPDEV archive against
 [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
 Run the showcase from the repository root:
@@ -539,7 +616,11 @@ python tools/nk_doctor.py --scope build
 ```
 
 For the Vulkan SDK, discovery is explicit and fail-closed: `-VulkanSdk` wins first, then
-`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. A usable
+`VULKAN_SDK`, then the newest numerically named usable installation under `C:\VulkanSDK`. With none
+of those, the MSYS2 UCRT64 `vulkan-headers` and `vulkan-loader` packages of
+[section 1](#1-install-the-core-toolchain) are used, from the first usable prefix among a `ucrt64\bin`
+already on `PATH`, `MSYS_PATH` and `C:\msys64\ucrt64`. An explicit path or `VULKAN_SDK` that is not
+usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
@@ -602,7 +683,8 @@ developer's machine layout. The conventions in force are:
 - `C:\msys64\ucrt64\bin` — the MSYS2 UCRT64 install root used above. Tools accept
   an explicit location first (`-MsysPath`, `MSYS_PATH`, or a `gcc` already on
   `PATH`) and otherwise assume this default install.
-- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`.
+- `C:\VulkanSDK` — the default Vulkan SDK root, after `-VulkanSdk` and `VULKAN_SDK`; the
+  MSYS2 UCRT64 prefix above is tried after it.
 - `C:\Windows` — the Windows system directory, used only when `WINDIR` is unset
   (system font discovery).
 
@@ -694,6 +776,12 @@ For automated or pre-loaded runs that require installed game data:
   a real Memory Stick, an SD card or a network drive. Title-specific cached
   assets and save identities are private inputs; this public guide
   deliberately does not enumerate them.
+- `SR_SAVES_CLAIMS`, a launcher-owned path, names the game's saves claims
+  record (`<saves>/.nakagawa-claims/<DISC_ID>.json`, #2744). The runtime
+  writes into it, names only, the savedata game names of saves the game wrote
+  (never one it only read) and the `ms0:` files
+  outside `PSP/SAVEDATA` that the game creates. Unset or empty, nothing is
+  recorded.
 - Legacy hierarchical trees under `fs/` are no longer listed or auto-migrated;
   a read-open miss may import a legacy flat `fs/` file once into the unified
   root, but write/create never creates under `fs/`.
@@ -750,7 +838,7 @@ Git history.
 ### Per-title decrypted input folder (standalone player and CLI)
 
 For the standalone player (`nakagawa_player.exe`) and `tools/nk_cli.py`:
-When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (the command-line tools decrypt nothing themselves):
+When an imported ISO contains an encrypted executable (`EBOOT.BIN`), the player's disc check decrypts it and the disc's encrypted modules into a per-title folder under the per-user data directory, and `nk_cli inspect` and `nk_cli build-package` read them from there (those two decrypt nothing themselves). `nk_cli bringup --decrypt-with-disc-check` runs the same disc check first, with the same engine and the same refusals, into that folder of the data folder the bring-up builds into; a file the check refuses is named and stays encrypted:
 
 ```text
 <user data>/titles/<DISC_ID>/decrypted/
@@ -1602,7 +1690,15 @@ it needs all of the following:
   `build/` finds it automatically.
 - `python`, `gcc`, and `mingw32-make` from either the current environment or the
   player's per-user downloaded build tools. The player changes `PATH` only for
-  the build child; it never edits system `PATH` or the registry.
+  the build child; it never edits system `PATH` or the registry. A relative `PATH`
+  entry is skipped, because it names a folder under the one the player started from.
+- On a Windows release install (the player in `bin/` with `source/` beside it, from the
+  ZIP or the installer), BUILD PACKAGE and **Report a problem** run only the release's
+  own Python in `prereqs/` or the one the player downloaded into its data folder. They
+  never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
+  even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
+  Without one of their own, BUILD PACKAGE offers the download and **Report a problem**
+  says that Python isn't available. A source checkout keeps the full search.
 - PowerShell. The unpacking of the downloaded Python archive (`Expand-Archive`)
   uses PowerShell 7 (`pwsh`) when it is installed and otherwise the built-in
   Windows PowerShell 5.1, so nothing needs installing; `NK_POWERSHELL` names a
@@ -1620,7 +1716,7 @@ its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
 does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
-PACKAGE for seconds; packaging verifies them. **Settings → About & Licenses** then lists the
+PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components and opens `prereqs/notices`, and **Remove Downloaded Build Tools** never
 touches `prereqs/`.
 
@@ -1667,8 +1763,13 @@ install with `MANIFEST_INVALID`; an absolute path, a `..` part, a colon (a
 drive-relative `a/D:x.dll` or a data stream), a character Windows refuses
 (`<>"|?*` or a control character), a trailing dot or space, or a device name
 such as `NUL` or `COM1.txt` stops it with `ARCHIVE_PATH_REJECTED`. A tar link
-whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`.
-Nothing is kept from a refused archive.
+whose target has one of those parts stops it with `ARCHIVE_LINK_REJECTED`, and
+so does a link that points at itself, inside itself, its own folder or a folder
+above it (also through other links of the archive, checked before each link is
+made and again by following every link once all are made), a hard link to a
+folder, and a link with another member's name or with a member inside it (also
+where the path already exists, as a Windows 8.3 alias can make it). A device or FIFO stops it with `ARCHIVE_SPECIAL_FILE_REJECTED`. Nothing is
+kept from a refused archive.
 
 Downloaded tools, verified archives, and extracted licence texts live under the
 current user's Nakagawa data folder in `prerequisites/`. **Settings → About &
@@ -1702,7 +1803,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
-| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card | That consent card, per build |
+| Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD PACKAGE consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
@@ -1839,14 +1940,14 @@ The update check asks GitHub's public Releases API which versions of
 `Jstar269/nakagawa-recomp` exist, and nothing else. The request is anonymous: it names itself
 `NakagawaRecomp/UpdateCheck` and carries no ID and no information about your PC or your games. The
 Updates page then shows this version, the newest one (pre-releases count), the release page link and the
-first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its signature,
-`.sha256.minisig` (two small files from the same hosts), and checks the signature with the project's
-update-signing public key, which is built into the player
+first lines of its notes. **DOWNLOAD** first fetches the release's `.sha256` file and its two signatures,
+`.sha256.minisig` and the post-quantum `.sha256.minisig2` (three small files from the same hosts), and checks
+both signatures with the project's two update-signing public keys, which are built into the player
 ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)). Only then does it fetch the Windows ZIP, and it keeps the
 ZIP in the `downloads` folder of Nakagawa's data folder (`%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
-one; on any mismatch the file is deleted. A release with no signature, a signature that doesn't match,
-or a build with no signing key gets no download from the player: the Updates page offers the release
+one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
+match, or a build without both signing keys gets no download from the player: the Updates page offers the release
 page instead. **INSTALL** is a separate click: it unpacks the checked ZIP into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` yourself. It never replaces the running version.

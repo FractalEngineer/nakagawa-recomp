@@ -513,8 +513,18 @@ repository ignores `*.nkcap`, and a capture is never committed or published.
 The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the title's own folder
 `<user data>/cache/bringup/<DISC_ID>/captures` (created on launch, removed with the title's build
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
-keeps empty variables. `nk_cli.py bringup` uses the same folder, always, and loops: every build
-translates each capture the folder holds (one `--code-capture=<file>` per capture in
+keeps empty variables. The player's BUILD PACKAGE and REBUILD PACKAGE (`nk_cli.py build-package`)
+translate every capture that folder holds, so a rebuild takes the call the last run stopped at
+(#4010). This translation in the player's build is Experimental: it is shown on synthetic captures
+only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
+runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
+`PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
+**Build not started** card: the message names the file and its folder and says to remove it, then
+build again. The file is never skipped or removed for you. The
+build log says how many captures it translates (`CODE_CAPTURES:`), and the package's cache metadata in
+`package.json` and `build-report.json` records the count as `codegen_options.code_captures`, which a
+build without captures leaves out. `nk_cli.py bringup` uses the same folder and the same check,
+always, and loops: every build translates each capture the folder holds (one `--code-capture=<file>` per capture in
 `CODEGEN_USER_ARGS`, so the package cache key changes with the set). When a launch stops at a capture
 the build did not translate, it builds and launches again, up to `--capture-rounds N` rounds
 (default 4, at most 16). The report's `code_capture` field and the summary list every round. It
@@ -990,9 +1000,13 @@ line names. Under the offscreen presenter, and in a hidden window that draws no 
 the overlay is not drawn and no input box opens. Without a configured script, the field stays open
 while the title continues.
 Otherwise Windows uses its native input box when the presenter cannot draw the keyboard. On a host without
-that fallback, a live field stops the run at `osk-host-unavailable` without supplying an answer or
-changing the field's output. If SDL refuses the surface or renderer after opening a keyboard, the log
-names the SDL error and the next poll uses the same host rules.
+that fallback (Linux or macOS with no SDL3 keyboard), the field is declined: it ends CANCELLED with its
+initial text, as when a person cancels, so the game is told no text was entered, and the run goes on.
+Every declined field is named on an `OSK_HOST_UNAVAILABLE` stderr line. With a person at a window that
+draws the in-game message dialog, the window also says the keyboard cannot be shown, and the keyboard
+stays open until the notice is closed; otherwise no notice is shown. A recording (`SR_RECORD`) keeps
+the cancel. If SDL refuses the surface or renderer after opening a keyboard, the log names the SDL
+error and the next poll uses the same host rules.
 
 ### The message dialog and the save list in the game window
 
@@ -1005,7 +1019,10 @@ for the drawing), and a person answers them:
   Circle (Esc, Z) answers No. The cursor starts on the game's default button. A dialog with OK
   alone is confirmed with Cross and cannot be cancelled. An error dialog shows `Game error 0x...`
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
-  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP).
+  the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
+  question only takes input after a frame records its message and both labels and presents
+  successfully. The text check rejects missing glyphs and truncated messages. A partially
+  clipped draw can still count as recorded. Input from before presentation is discarded.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
@@ -1030,6 +1047,9 @@ save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
+If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
+No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
+their default answer.
 
 ### Scripted keyboard answers
 
@@ -1557,11 +1577,13 @@ desktop, and at any host speed:
 | --- | --- | --- |
 | Audio queue depth and the waits of `sceAudioOutput*Blocking` | Follow a model that plays 44100 frames a second of guest time from the first push, whether the host has an output device, none, or a mixer that is full or behind. The host mixer only follows: it may drop or pad, never feeds back | The host mixer's depth; no device means open-loop pacing |
 | Host mixer drops | Logged with counts: `audio: host mixer queue is full ...` on the first drop and each time the count doubles, and `AUDIOSTAT_HOST_DROPPED: pushes=<n> frames=<n>` at exit. A host mixer that ran dry logs `audio: host mixer underrun ...` the same way, counted in `underruns=` of `AUDIOSTAT_HOST` | Same |
-| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) virtual card: 65536 clusters of 64 sectors of 512 bytes (2 GiB), minus the clusters (32 KiB) the files under the Memory Stick folder occupy. Saves the run writes use space. The host volume is not read | The host volume's size and free space |
+| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) card: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363), minus the clusters (32 KiB) the files under the Memory Stick folder occupy. Saves the run writes use space. The host volume is not read | The same card, with the host volume's free space when that is smaller |
 | WLAN MAC address and OpenPSID on fresh user data | Derived from a seed, never random, and not saved: the MAC is unicast with the locally administered bit set (no console's own address is), the OpenPSID is non-zero. The seed is `SR_IDENTITY_SEED`, default `nakagawa-deterministic-profile-v1`. An identity already in the user data is used as it is | Random, saved on first use |
 
 None of these hides a failure: a host disk that really is full still fails the write with a host
-error, and the synthetic identity is never a console's. A console-bound value still comes only from
+error, and the synthetic identity is never a console's. With or without the flag, the card is also
+the limit: a write that would need more clusters than it has free is refused with the PSP's
+no-space error and a named `MEMSTICK_FULL` line (#3745). A console-bound value still comes only from
 the user's own overlay.
 
 `tools/nk_safety.ps1` holds the helpers whose failure modes are silent (bounded wait,
@@ -1952,7 +1974,7 @@ capture.
 | `SR_FONTDIR=ABSOLUTE_PATH` | Override the project font directory (relative values are rejected; unset uses the executable's sibling `font`). The `flash0:` font device and the HLE `sceFont` shim both serve the slot files named in `src/core/nk_font_slots.h`, from the user-imported cache first and then from this directory. A cache file is served only when its manifest vouches for it (listed, size and SHA-256 match, accepted by the reader as that slot); otherwise the slot falls through to this directory with a named `flash0:` refusal. This directory never serves files from an imported cache (a directory holding `manifest.json`, or the cache itself); `SR_FONTLOG=1` names each slot's source |
 | `SR_DATAROOT=ABSOLUTE_PATH` | Override the extracted-XB data root (relative values are rejected; unset uses the executable-anchored HST tree). The executable-anchored root and walked descendants reject reparse points; an explicitly configured root is operator-trusted and may be a junction for a staged long-path fixture. Access-time replacement races inside that trusted root are not a containment boundary. |
 | `SR_FSDIR=PATH` | Legacy flat `fs/` source for one-time read-open import into the unified Memory Stick root; relative paths, including `.`/`..`, are resolved against the current directory. Write/create never creates under this root |
-| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick |
+| `SR_MEMSTICK=PATH` | Canonical host Memory Stick root shared by ordinary `sceIo*` `ms0:` I/O and savedata (default `memstick/`). Point it at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. On Windows the launcher refuses by name a value that names a device (a path under the `\\.\` device namespace, or a folder named `NUL` or `COM1`) instead of falling back to the default stick. Before creating or probing the folder, the launcher resolves links, junctions and `subst` drives and refuses the top folder of a drive, share or mounted volume (`/`, `/media/<user>/<card>`). On Windows it also refuses an explicit folder on a removable drive, network drive or share, CD/DVD or unknown drive, or a folder whose drive it cannot check (#3739). On Linux and macOS the launcher checks for the top folder and leaves the volume type unchecked. Nakagawa-created save subfolders such as a portable copy's `data/saves` can still live on a removable drive. These checks apply to the launcher. The bare runtime and `nk_cli bringup` use the inherited value directly. |
 | `SR_HOST_TIME_ZONE=MINUTES,0\|1` | Set by the launcher from the host's local time zone: the standard offset from UTC in minutes and whether daylight saving is on now. The runtime adopts it as the console's time zone and daylight saving only when the registry overlay does not exist yet or is invalid (that save moves the invalid file to `system.json.corrupt`), and saves it there; an overlay that exists but cannot be read gets nothing seeded and is left in place; an empty or malformed value keeps the measured seed (-300, on) |
 | `SR_SYSTEM_REGISTRY=PATH` | Overlay file of the virtual PSP system registry: every `sceReg` change a game saves with `sceRegFlushCategory`/`sceRegFlushRegistry`, as schema-versioned JSON replaced atomically (default `registry/system.json` in the per-user data directory). A corrupt file is reported, ignored, and moved to `<file>.corrupt` on the next save (at start-up, when `SR_HOST_TIME_ZONE` seeds the time zone); a file that cannot be read is reported and left in place, and no save writes over it in that run |
 
@@ -2244,7 +2266,8 @@ $env:SR_WATCH = '0x08a00000:4'; $env:SR_FLIGHT = 'watch,hle;256'; $env:SR_FLIGHT
 
 Switches. `SR_FLIGHT_RECORDER_LINKED` is a compile-time define that the Makefile adds to the runtime, generated-code
 and GE compile flags. When it is defined, each `SR_FLIGHT_RECORD_CLASS` site calls `sr_flight_class_enabled()`,
-and guest store helpers test `g_sr_watch_enabled` first. `SR_FLIGHT` arms the recorder at run time, and
+and arming `SR_WATCH` sets its bit of the store instruments' armed word, which the guest store helpers
+test first. `SR_FLIGHT` arms the recorder at run time, and
 with it unset the recorder stays disarmed. The Makefile has no switch that omits the define, so the
 recorder-absent build passes `-USR_FLIGHT_RECORDER_LINKED` through an overridden `DEPFLAGS`. The compile rules place
 `DEPFLAGS` after `CFLAGS`, `RECOMP_FLAGS` and `GE_CFLAGS`, so the undefine wins on the compile lines the
@@ -2908,7 +2931,10 @@ retail title is private: keep it out of the repository and every upload.
    software-drawn picture. `software_ge` means `SR_GPU_GE` asked for the GPU renderer and `gegpu_init` failed.
    `vulkan_cpu` means the selected Vulkan device runs on the CPU, regardless of the GE renderer in use. The
    `ge` field still records which GE renderer started. An explicitly selected GDI or software GE path alone
-   gives `fallback=none`. The native player names a fallback
+   gives `fallback=none`. When the Vulkan presenter started and the GPU GE was asked for, the line can end
+   with a `missing_features=<names>` field, the requested device capabilities the device lacks, comma-separated
+   (the names and when each is reported: [`src/rt/gpu_sdl3vk/README.md`](../src/rt/gpu_sdl3vk/README.md));
+   a run that lacks none writes the line without the field. The native player names a fallback
    on the game's page, with Hide for the rest of its session. The game window names it too, over the picture, in
    every play mode (the [render notice](ENHANCEMENT_CONTRACT.md#1024-the-render-notice)): a chip at the bottom left
    that any pause hides for the rest of the run, or, in the GDI window, a band of text that F1 hides. Such a run

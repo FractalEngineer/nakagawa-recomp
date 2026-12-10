@@ -11,9 +11,13 @@
 #ifndef PLAYER_HOST_H
 #define PLAYER_HOST_H
 
+#include "setup_staging.h"
+
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_dialog.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,7 +29,8 @@ typedef enum {
     PLAYER_HOST_PICK_FONTS,     /* the PSP .pgf fonts; any number, one folder */
     PLAYER_HOST_PICK_SAVE,      /* Add a save (#1883): one save's folder, a folder picker */
     PLAYER_HOST_PICK_TEXPACK,   /* a title's texture pack: its folder, a folder picker */
-    PLAYER_HOST_PICK_CHEAT_DB   /* one CWCheat database */
+    PLAYER_HOST_PICK_CHEAT_DB,  /* one CWCheat database */
+    PLAYER_HOST_PICK_APK        /* Build for Android (#3956): the Nakagawa APK; one file */
 } PlayerHostPick;
 
 /* Show the host's open-file picker for `what` (the folder picker for a save),
@@ -76,6 +81,17 @@ void player_host_set_app_identity(void);
  * capture and the UI regression harness's last frame. False when the pixels
  * could not be read or the file not written; SDL_GetError() says why. */
 bool player_host_save_screenshot(SDL_Renderer *renderer, const char *path);
+
+/* Open, size and stage a Storage Access Framework document on the caller's
+ * worker. The digest compares the copied bytes with the stream SDL read.
+ * out_name, when given, receives the document's file name for a message, also
+ * when the import fails after the name was learned: the name it is imported
+ * under, else the display name its provider reported; empty when neither is known. */
+bool player_host_import_content_uri(const char *uri, const char *dest_dir, bool font,
+                                    PlayerStageImportOptions options,
+                                    char *out_path, size_t out_path_size, char out_sha256[65],
+                                    char *out_name, size_t out_name_size,
+                                    char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

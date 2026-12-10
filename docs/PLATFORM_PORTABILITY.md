@@ -158,13 +158,104 @@ The PC scaler, button mapping and frame-log tests run with `python3 -m unittest 
 The target checks the application memory budget before creating `gu-cube.3dsx`. Copy that
 file and `gu-cube.smdh` from `build/lite-3ds/cube/` to `sdmc:/3ds/gu-cube/` and
 start the application in Homebrew Launcher on a New 3DS. START+SELECT requests exit.
+The display journal separates swaps the presenter queues from swaps it observes GSP complete.
+`LITE_SCANOUT accepted=1` samples the queued picture. Frame intervals and `LITE_EXIT frames`
+count swaps once the pending flag clears. `LITE_PRESENT_COUNTS` also names accepted swaps whose
+completion was unconfirmed at exit. The interval uses the time the application observed
+completion. It does not measure when a pixel became visible on the physical display.
+
 The physical B/A/Y/X buttons map to PSP Cross/Circle/Square/Triangle. The circle pad
 drives the PSP analog stick. Audio uses the existing null output.
+The build keeps no saves claims record of the shared Memory Stick (#2744): an
+`SR_SAVES_CLAIMS` value set anyway is refused once with `SAVES_CLAIMS_UNSUPPORTED`,
+and nothing is recorded.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
-available memory and records interval and presentation times every 60 presented frames.
+available memory and writes frame windows and first-seen HID inputs on exit. Each window
+covers up to 60 observed completions, separating presentation work from any deferred
+display VBlank wait (`wait_avg_ms`). The `vb*` counts use top-screen GSP events between
+completion observations and flag intervals spanning APT suspend separately.
 The exit record includes the frame total, reason and observed stack use. Return the log
 to qualify the device run.
+
+A start that cannot go on stops on the bottom screen with its code, a sentence and the log
+path, and waits for START (or HOME and Close). An Old 3DS, 3DS XL or 2DS stops there with
+`LITE_NEW_3DS_REQUIRED`. Any other failing exit shows its code the same way, so a refusal is
+never a black screen.
+
+### Building a disc title for New 3DS (Experimental, #4000)
+
+**Status: not yet run on a console (NOT_RUN).** This section describes the code and what
+its host tests check. No disc title has booted from this route on a New 3DS or in an
+emulator yet. The Old 3DS stop was seen only in an emulator, with the cube build; that is
+not a console measurement.
+
+The same target builds one disc the PC has already compiled. It reuses that disc's
+generated C and its flat image, and runs the title from the SD card. Pass the disc's
+validated title manifest (it must have a `disc` block) and its existing build directory:
+
+```sh
+make -j4 -f mk/lite_3ds.mk LITE_TITLE=1 GAME_NAME=<game> BUILD_DIR=build/<game> \
+    TITLE_MANIFEST=<manifest.json> lite-3ds
+```
+
+`tools/title_manifest.py --lite-3ds-layout` writes the title's layout header from the
+manifest and the size of `build/<game>/<game>_image.bin`: the disc ID, the image base and
+entry, the exact image size, and the low guest backing a zero-based image needs. The build
+stops by name before compiling when an input is wrong: `LITE_TITLE_MANIFEST_REQUIRED`,
+`LITE_TITLE_GENERATED_INPUT_MISSING`, `LITE_TITLE_IMAGE_MISSING`,
+`LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_REVISIONS_UNSUPPORTED` (the build accepts one disc
+ID, so a manifest that lists compatible revisions is refused),
+`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
+title's own image, a 4 MiB linear heap and the VFPU tables (`LITE_MEMORY_BUDGET_EXCEEDED`).
+RomFS carries only the build record and the project's VFPU tables. The game's data stays
+on the SD card, in one folder per disc:
+
+| SD path | Holds |
+| --- | --- |
+| `sdmc:/3ds/<game>/<game>.3dsx` | the application (with its `.smdh`) |
+| `sdmc:/3ds/nakagawa-lite/<DISC_ID>/disc.iso` | the user's own disc image |
+| `sdmc:/3ds/nakagawa-lite/<DISC_ID>/program.bin` | the flat image the build was made from |
+| `sdmc:/3ds/nakagawa-lite/<DISC_ID>/modules/` | the disc's game modules, decrypted on the PC |
+| `sdmc:/3ds/nakagawa-lite/fonts/` | the project fonts |
+| `sdmc:/3ds/nakagawa-lite/<DISC_ID>/ms0/` | the title's Memory Stick (saves) |
+| `sdmc:/3ds/nakagawa-lite/<DISC_ID>/log.txt` | the log |
+
+These files come from the user's own disc. They go only from the user's PC to their own
+console and are never shared (AGENTS.md Section 5).
+
+On start the application checks, each a named stop on the bottom screen:
+
+- the console is a New 3DS, New 3DS XL or New 2DS XL (`LITE_NEW_3DS_REQUIRED`);
+- `disc.iso` and `program.bin` exist (`LITE_TITLE_DISC_UNAVAILABLE`,
+  `LITE_TITLE_IMAGE_UNAVAILABLE`);
+- `program.bin` has the size the build was made from (`LITE_TITLE_IMAGE_SIZE_MISMATCH`);
+- the disc's `PARAM.SFO` is readable and names the build's disc ID
+  (`LITE_METADATA_UNREADABLE`);
+- the game does not ask for the PSP's extended 64 MB RAM (`LITE_64M_RAM_REQUIRED`).
+
+The log is buffered in memory and written to the card every three seconds and at exit,
+because the card is slow for many small writes. A full buffer is named with
+`LITE_LOG_BUFFER_FULL` and the count of dropped bytes. A stop the screen does not know by
+name shows the runtime's last named log line.
+
+Guest `ms0:/` is the contained directory `ms0/` beside the title. It goes through the same
+contained path rules as the PC (FAT names, no host path outside the root). A card with no
+`ms0/` folder yet gets one at the first Memory Stick operation, as the PC makes its folder.
+Saves are staged whole files with a journal, as on the PC. FAT has no directory flush, so
+the log names `SAVEDATA_SD_METADATA_NOT_DURABLE` once. FAT has no replacing rename either:
+where a save replaces a file (the one copy a list overwrite keeps, or a recovery putting
+the previous version back) the old file is removed and then the new one renamed. A stop
+between the two leaves the incoming file whole under its own name, and the next save
+operation's recovery finishes the job. The console runs one foreground game, so
+the save lock is held inside the process only. Old flat-layout imports do not exist on
+the 3DS. In deterministic runs the pad is read once at each guest VBlank, so input does
+not depend on when the host pumps.
+
+Named limits of this route: sound is muted (the null output, as for the cube). The guest
+keyboard is not shown: a request for text ends cancelled with `OSK_HOST_UNAVAILABLE` in
+the log, as on any host without a keyboard presenter. Movies stay refused by name. The
+build is Experimental and slow; speed is not a gate.
 
 ## Renderer seam (#3493)
 

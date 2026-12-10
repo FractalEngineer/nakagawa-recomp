@@ -201,8 +201,12 @@ static int player_ui_test_music_state(const char *name) {
 }
 
 /* PICK_FILE=<path>: the file the next host picker returns, and whether the script has
-   reached it. The main thread is the one that set the harness up. */
+   reached it. PICK_FILES=<path>|<path>...: the files it returns when the user picked
+   several, in that order (s_ui_test_pick then holds them one after another, each ended by
+   a NUL). The main thread is the one that set the harness up. */
+#define UI_TEST_PICK_MAX 8
 static char s_ui_test_pick[1024];
+static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
@@ -252,6 +256,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_OUTDATED_SCAN=<timeout ms>: until the scan for games an older Nakagawa built has
+       been applied, with none still running or asked for. The scan hashes the source tree
+       on a worker, so it takes as long as the machine does; a fixed wait raced it. */
+    if (strncmp(token, "WAIT_OUTDATED_SCAN=", 19) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 19, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     /* WAIT_MUSIC=<state>,<timeout ms>: until the launcher music is in that state
        (player_ui_music_state_name). */
     if (strncmp(token, "WAIT_MUSIC=", 11) == 0) {
@@ -273,6 +289,16 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
     if (strcmp(token, "FOCUS_LOST") == 0 || strcmp(token, "FOCUS_GAINED") == 0) {
         event->type = strcmp(token, "FOCUS_LOST") == 0 ? SDL_EVENT_WINDOW_FOCUS_LOST
                                                        : SDL_EVENT_WINDOW_FOCUS_GAINED;
+        return 1;
+    }
+    /* The window shown again over what covered it, or moved to a display of another
+       scale, as SDL reports it: the launcher reads nothing new, but presents (#4027). */
+    if (strcmp(token, "WINDOW_EXPOSED") == 0) {
+        event->type = SDL_EVENT_WINDOW_EXPOSED;
+        return 1;
+    }
+    if (strcmp(token, "DISPLAY_SCALE_CHANGED") == 0) {
+        event->type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
         return 1;
     }
     if (strncmp(token, "WAIT_VIEW=", 10) == 0) {
@@ -464,6 +490,28 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         /* The file the next host picker returns (player_ui_test_answer_picker). */
         if (!token[10] || strlen(token + 10) >= sizeof(s_ui_test_pick)) return -1;
         snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 10);
+        s_ui_test_pick_count = 1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    if (strncmp(token, "PICK_FILES=", 11) == 0) {
+        /* Several files from one picker, as a multi-select returns them. An empty entry or
+           more than UI_TEST_PICK_MAX of them is a script error. */
+        int count = 1;
+        if (strlen(token + 11) >= sizeof(s_ui_test_pick)) return -1;
+        snprintf(s_ui_test_pick, sizeof(s_ui_test_pick), "%s", token + 11);
+        for (char *p = s_ui_test_pick; *p; ++p) {
+            if (*p != '|') continue;
+            *p = '\0';
+            count++;
+        }
+        if (count > UI_TEST_PICK_MAX) return -1;
+        for (const char *p = s_ui_test_pick, *end = p + strlen(token + 11); p <= end;
+             p += strlen(p) + 1u) {
+            if (!*p) return -1;
+        }
+        s_ui_test_pick_count = count;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
@@ -674,7 +722,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                         SDL_Renderer *renderer, bool running,
                                         uint64_t render_elapsed_ns,
                                         uint64_t validation_calls,
-                                        const char *invalid_disc_message) {
+                                        const char *invalid_disc_message,
+                                        unsigned script_step) {
     const GameRecord *selected = NULL;
     NkRuntimePackageStatus package_status = NK_RUNTIME_PACKAGE_MISSING;
     if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
@@ -816,7 +865,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "rebuild_queue_paused=%d prompt_version=%s "
            "input_class=%s input_files=%zu next_input_class=%s next_input_files=%zu "
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
-           "music=%s game_music=%s inspect_layout=%d\n",
+           "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -904,7 +953,9 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                : strstr(app->drop_notice, "being set up") ? "busy" : "summary",
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_snd0_state_name(g_ui_test_next_ui),
-           app->dev_log.inspect_layout ? 1 : 0);
+           app->dev_log.inspect_layout ? 1 : 0, script_step,
+           player_ui_nk_last_presented(g_ui_test_next_ui) ? 1 : 0,
+           player_ui_nk_test_font_bytes(g_ui_test_next_ui));
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions, and this is where
@@ -1427,6 +1478,10 @@ void player_ui_test_report_startup(const PlayerUiTest *t, const PlayerUiNk *next
     if (next_ui != NULL && t->mode) {
         puts("[PLAYER_UI_TEST] UI_NEXT_ACTIVE");
     }
+    if (t->mode) {
+        /* Whether the launcher lets the display sleep (#3750), as SDL holds it. */
+        printf("[PLAYER_UI_TEST] display_may_sleep=%d\n", SDL_ScreenSaverEnabled() ? 1 : 0);
+    }
     if (t->mode && getenv("NK_UI_TEST_REPORT_COMPATIBILITY") != NULL) {
         player_ui_nk_test_report_compatibility();
     }
@@ -1479,7 +1534,7 @@ void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,
         player_ui_test_report_frame(
             0, app, renderer, true,
             SDL_GetTicksNS() - t->first_frame_started_ns, validations,
-            invalid_disc_message);
+            invalid_disc_message, t->script_step);
     }
 }
 
@@ -1621,6 +1676,31 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_outdated_scan) {
+        const bool applied = app->outdated.scanned && !app->outdated.scan_running &&
+                             !app->outdated.scan_requested;
+        const unsigned long long elapsed_ms =
+            (unsigned long long)(ui_test_now - t->wait_started_ms);
+        if (applied) {
+            printf("[PLAYER_UI_TEST] wait_outdated_scan result=PASS outdated=%d prompt=%d "
+                   "frames=%d elapsed_ms=%llu\n",
+                   player_app_outdated_count(app),
+                   player_app_rebuild_prompt_visible(app) ? 1 : 0,
+                   t->frame - t->wait_started_frame, elapsed_ms);
+            t->waiting_for_outdated_scan = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_outdated_scan result=FAIL scanned=%d "
+                    "running=%d requested=%d frames=%d elapsed_ms=%llu\n",
+                    app->outdated.scanned ? 1 : 0, app->outdated.scan_running ? 1 : 0,
+                    app->outdated.scan_requested ? 1 : 0,
+                    t->frame - t->wait_started_frame, elapsed_ms);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (t->waiting_for_report) {
         if ((t->wait_report_mask >> (unsigned)app->report.phase) & 1u) {
             printf("[PLAYER_UI_TEST] wait_report phase=%d result=PASS\n", (int)app->report.phase);
@@ -1674,6 +1754,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
     int next_event = player_ui_test_next_event(
         t->events, &t->event_cursor, &scripted_event);
     if (next_event > 0) {
+        t->script_step++;
         if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
@@ -1732,6 +1813,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, bool *running,
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_layout = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN) {
+            t->wait_started_ms = ui_test_now;
+            t->wait_started_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_outdated_scan = true;
+            printf("[PLAYER_UI_TEST] wait_outdated_scan started\n");
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MUSIC) {
             t->wait_music_state = (int)scripted_event.user.windowID;
@@ -1913,7 +2001,7 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
         player_ui_test_report_frame(t->frame, app, renderer,
                                    running && !app->should_quit,
                                    SDL_GetTicksNS() - t->frame_started_ns,
-                                   validations, invalid_disc_message);
+                                   validations, invalid_disc_message, t->script_step);
         if (!running || app->should_quit) {
             bool captured = t->screenshot_path &&
                 player_host_save_screenshot(renderer, t->screenshot_path);
@@ -2117,7 +2205,13 @@ typedef struct UiTestPickCall {
 
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
-    const char *const files[2] = { s_ui_test_pick, NULL };
+    const char *files[UI_TEST_PICK_MAX + 1];
+    const char *next = s_ui_test_pick;
+    for (int i = 0; i < s_ui_test_pick_count; i++) {
+        files[i] = next;
+        next += strlen(next) + 1u;
+    }
+    files[s_ui_test_pick_count] = NULL;
     call->callback(call->userdata, files, 0);
     return 0;
 }
@@ -2407,25 +2501,47 @@ PackageHttpOpen player_ui_test_cheat_db_transport(void) {
     return player_cheat_db_test_open;
 }
 
-/* The key update signatures are checked with: a TEST-ONLY key from
-   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub when the test wrote one, so its
-   synthetic releases can be signed. Without that file *handled stays false and the
-   caller uses the built-in key. */
-bool player_ui_test_update_signing_key(NkMinisignKey *out, bool *handled) {
-    const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+/* One key file of NK_UI_TEST_UPDATE_DIR, read whole. False when it is absent or
+   does not fit. */
+static bool player_ui_test_read_key_file(const char *dir, const char *name, char *text,
+                                         size_t text_size, size_t *length) {
     char path[NK_MAX_PATH];
-    char text[512];
     FILE *file;
-    *handled = false;
-    if (dir && snprintf(path, sizeof(path), "%s%cupdate_signing_key.pub", dir,
-                        nk_platform_path_separator()) < (int)sizeof(path) &&
-        (file = nk_fopen_utf8(path, "rb")) != NULL) {
-        size_t length = fread(text, 1, sizeof(text), file);
-        fclose(file);
-        *handled = true;
-        return length < sizeof(text) && nk_minisign_parse_key(text, length, out);
+    if (snprintf(path, sizeof(path), "%s%c%s", dir, nk_platform_path_separator(), name) >=
+        (int)sizeof(path)) {
+        return false;
     }
-    return false;
+    file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    *length = fread(text, 1, text_size, file);
+    fclose(file);
+    return *length < text_size;
+}
+
+/* The keys update signatures are checked with: TEST-ONLY keys from
+   NK_UI_TEST_UPDATE_DIR's update_signing_key.pub and update_signing_key_pq.pub when
+   the test wrote the first, so its synthetic releases can be signed. A missing or
+   unreadable second file then fails closed like a missing built-in key. Without the
+   first file *handled stays false and the caller uses the built-in keys. */
+bool player_ui_test_update_signing_keys(NkUpdateSigningKeys *out, bool *handled) {
+    const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    char text[512];
+    size_t length = 0;
+    *handled = false;
+    memset(out, 0, sizeof(*out));
+    if (!dir || !player_ui_test_read_key_file(dir, "update_signing_key.pub", text,
+                                              sizeof(text), &length)) {
+        return false;
+    }
+    *handled = true;
+    if (!nk_minisign_parse_key(text, length, &out->classic) ||
+        !player_ui_test_read_key_file(dir, "update_signing_key_pq.pub", text, sizeof(text),
+                                      &length) ||
+        !nk_minisign2_parse_key(text, length, &out->pq)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    return true;
 }
 
 #endif /* NK_PLAYER_UI_REGRESSION_TEST */

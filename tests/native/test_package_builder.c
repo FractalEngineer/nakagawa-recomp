@@ -766,6 +766,15 @@ static int run_python_probe_stub(int argc, char *argv[]) {
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
         "sysconfig.get_platform().startswith('mingw') or "
         "not ((3, 14) <= sys.version_info[:2] <= (3, 15)))";
+    /* Every start is written down when asked, so a case can prove that an interpreter
+     * outside the release's own folders was never started, not even for the probe. */
+    const char *record = getenv("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+    if (record && record[0]) {
+        FILE *log = nk_fopen_utf8(record, "ab");
+        if (!log) return 96;
+        fprintf(log, "%s\n", argv[0]);
+        fclose(log);
+    }
     if (argc != 3 || strcmp(argv[1], "-c") != 0) return 97;
     bool is_315_probe = strcmp(argv[2], probe_315) == 0;
     if (!is_315_probe && strcmp(argv[2], probe_314_or_315) != 0) return 97;
@@ -1762,6 +1771,151 @@ restore:
     free(saved_mode);
 }
 
+#if !defined(__ANDROID__)
+#if defined(_WIN32) || defined(_WIN64)
+#define OWN_PYTHON_PLANTED_NAME "python.exe"
+#define OWN_PYTHON_TOOL_NAME "python"
+#define own_python_chdir _chdir
+#define own_python_getcwd(buffer, size) _getcwd(buffer, (int)(size))
+#else
+#define OWN_PYTHON_PLANTED_NAME "python3"
+#define OWN_PYTHON_TOOL_NAME "python3"
+#define own_python_chdir chdir
+#define own_python_getcwd getcwd
+#endif
+
+/* How many starts the probe stub wrote to record whose program path contains needle
+   (every start for NULL); 0 when nothing was started. */
+static int own_python_starts(const char *record, const char *needle) {
+    FILE *file = nk_fopen_utf8(record, "rb");
+    if (!file) return 0;
+    char line[NATIVE_TEST_PATH_MAX + 16];
+    int count = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (!needle || strstr(line, needle)) count++;
+    }
+    fclose(file);
+    return count;
+}
+
+static void own_python_case(const char *case_name, const char *install_root,
+                            const char *data_root, const char *record,
+                            const char *expected_relative) {
+    char found[NK_MAX_PATH];
+    char expected[NK_MAX_PATH];
+    (void)nk_remove_utf8(record);
+    bool ok = package_builder_find_python_in_root(install_root, data_root, found, sizeof(found));
+    printf("[PACKAGE_BUILDER_OWN_PYTHON] case=%s found=%s path=%s outside_starts=%d\n", case_name,
+           ok ? "true" : "false", ok ? found : "", own_python_starts(record, "outside"));
+    fflush(stdout);
+    if (expected_relative) {
+        assert(ok);
+        assert(nk_platform_absolute_path(expected_relative, expected, sizeof(expected)));
+        assert(strcmp(found, expected) == 0);
+    } else {
+        assert(!ok);
+        assert(found[0] == '\0');
+    }
+}
+
+/* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
+   one it downloaded into its own data folder. A runnable 3.15 planted outside them, named
+   by PYTHON and on PATH, is never started, not even for the version probe, and with no
+   Python of its own the lookup says none. A source checkout keeps the developer search,
+   and no host follows a relative PATH entry into the working directory. */
+static void test_release_install_runs_only_its_own_python(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a release install starts only its own Python (#3749)\n");
+    char *saved_path = copy_env_value("PATH");
+    char *saved_python = copy_env_value("PYTHON");
+    char *saved_isolation = copy_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON");
+    char *saved_mode = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE");
+    char *saved_record = copy_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD");
+
+    BundleFixture fx;
+    bundle_fixture_create(&fx, "release-own-python");
+    char outside[NATIVE_TEST_PATH_MAX];
+    char planted[NATIVE_TEST_PATH_MAX];
+    char record[NATIVE_TEST_PATH_MAX];
+    char data_root[NATIVE_TEST_PATH_MAX];
+    char checkout[NATIVE_TEST_PATH_MAX];
+    char found[NK_MAX_PATH];
+    bundle_test_path(outside, sizeof(outside), fx.root, "outside");
+    assert(nk_platform_mkdir_p(outside));
+    bundle_test_path(planted, sizeof(planted), outside, OWN_PYTHON_PLANTED_NAME);
+    copy_self_executable(planted);
+    bundle_test_path(record, sizeof(record), fx.root, "python-starts.txt");
+    bundle_test_path(data_root, sizeof(data_root), fx.root, "user");
+    assert(nk_platform_mkdir_p(data_root));
+    /* A checkout's player runs from <checkout>/build, with no source/ beside it. */
+    bundle_test_path(checkout, sizeof(checkout), fx.root, "checkout/build");
+    assert(nk_platform_mkdir_p(checkout));
+
+    native_test_set_env("PATH", outside);
+    native_test_set_env("PYTHON", planted);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_MODE", "cpython-315");
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", record);
+
+    /* The planted interpreter is a usable one: a checkout's search finds and probes it. */
+    assert(!package_builder_release_install(checkout));
+    own_python_case("checkout-keeps-the-search", checkout, data_root, record, planted);
+    assert(own_python_starts(record, "outside") >= 1);
+
+#if defined(_WIN32) || defined(_WIN64)
+    char own[NATIVE_TEST_PATH_MAX];
+    assert(package_builder_release_install(fx.install_root));
+    /* 1. The release's own prereqs/python, the one Report a problem never tried before. */
+    bundle_test_path(own, sizeof(own), fx.prereqs, kBundleFiles[0]);
+    own_python_case("release-own-prereqs", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 2. Without it, the pinned Python downloaded into the player's own data folder. */
+    assert(nk_remove_utf8(own) == 0);
+    bundle_test_path(own, sizeof(own), data_root, "prerequisites/python/python.exe");
+    fclose(bundle_test_open(data_root, "prerequisites/python/python.exe", "wb"));
+    copy_self_executable(own);
+    own_python_case("release-own-download", fx.install_root, data_root, record, own);
+    assert(own_python_starts(record, "outside") == 0);
+    /* 3. Neither: no Python, and nothing outside was started. */
+    assert(nk_remove_utf8(own) == 0);
+    own_python_case("release-no-own-python", fx.install_root, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+#else
+    /* No build-tools download exists off Windows: the build uses the system's Python by
+       design, so a release layout keeps the search. */
+    assert(!package_builder_release_install(fx.install_root));
+#endif
+
+    /* A relative PATH entry names a folder under the working directory: never followed,
+       for Python or for a tool, while the same folder written absolutely is. */
+    char saved_cwd[NATIVE_TEST_PATH_MAX];
+    assert(own_python_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+    assert(own_python_chdir(fx.root) == 0);
+    native_test_set_env("PATH", "outside");
+    native_test_set_env("PYTHON", NULL);
+    native_test_set_env("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", "1");
+    own_python_case("relative-path-entry", checkout, data_root, record, NULL);
+    assert(own_python_starts(record, NULL) == 0);
+    assert(!package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    native_test_set_env("PATH", outside);
+    own_python_case("absolute-path-entry", checkout, data_root, record, planted);
+    assert(package_builder_find_tool(OWN_PYTHON_TOOL_NAME, found, sizeof(found)));
+    assert(own_python_chdir(saved_cwd) == 0);
+
+    native_test_set_env("NAKAGAWA_TEST_PYTHON_STUB_RECORD", NULL);
+    assert(native_test_remove_tree(fx.root));
+    restore_env_value("PATH", saved_path);
+    restore_env_value("PYTHON", saved_python);
+    restore_env_value("NAKAGAWA_PLAYER_UI_TEST_NO_HOST_PYTHON", saved_isolation);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_MODE", saved_mode);
+    restore_env_value("NAKAGAWA_TEST_PYTHON_STUB_RECORD", saved_record);
+    free(saved_path);
+    free(saved_python);
+    free(saved_isolation);
+    free(saved_mode);
+    free(saved_record);
+}
+#endif
+
 /* #3480: a per-user install made before #3457 wrote installed.json without the
  * "package" object on MSYS2 (.pkg.tar.*) artifacts. Those artifacts must count
  * as not installed so the About screen and build flow offer to re-download. */
@@ -1863,7 +2017,8 @@ static void test_prereq_package_record_required(void) {
 
 /* The build child for test_build_speed_reaches_the_child: this binary, started by
  * package_builder_start in place of Python with argv[1] "--build-speed-probe" in place of
- * nk_cli.py. It writes the --build-speed it was given to <progress file>.speed and
+ * nk_cli.py. It writes the arguments nk_cli.py would get, one a line, to
+ * <progress file>.args, and the --build-speed it was given to <progress file>.speed, and
  * stays, that file still open, until <progress file>.release appears, so the parent can
  * read the priority it runs at. The file is complete only once the child exits, so the
  * parent reads it after that, never while the child runs. */
@@ -1875,9 +2030,19 @@ static int run_build_speed_probe(int argc, char *argv[]) {
         if (strcmp(argv[i], "--progress-json") == 0) progress = argv[i + 1];
     }
     if (!speed || !progress) return 2;
-    char path[NK_MAX_PATH];
-    snprintf(path, sizeof(path), "%s.speed", progress);
+    char path[NK_MAX_PATH + 16];
+    snprintf(path, sizeof(path), "%s.args", progress);
     FILE *f = fopen(path, "wb");
+    if (!f) return 3;
+    for (int i = 2; i < argc; ++i) {
+        if (fputs(argv[i], f) == EOF || fputc('\n', f) == EOF) {
+            fclose(f);
+            return 4;
+        }
+    }
+    if (fclose(f) != 0) return 4;
+    snprintf(path, sizeof(path), "%s.speed", progress);
+    f = fopen(path, "wb");
     if (!f) return 3;
     if (fputs(speed, f) == EOF) {
         fclose(f);
@@ -2177,7 +2342,95 @@ static void test_build_speed_reaches_the_child(void) {
         nk_remove_utf8(path);
         snprintf(path, sizeof(path), "%s.release", session.progress_file_path);
         nk_remove_utf8(path);
+        snprintf(path, sizeof(path), "%s.args", session.progress_file_path);
+        nk_remove_utf8(path);
     }
+}
+
+/* Runs one build of `session` with the probe child and puts the arguments nk_cli.py got,
+   one a line, in args. */
+static void run_probe_build(PackageBuildSession *session, const char *self,
+                            const char *user_data_root, const char *log_dir,
+                            char *args, size_t args_size) {
+    char path[NK_MAX_PATH + 16];
+    assert(package_builder_start(session, self, "--build-speed-probe", user_data_root,
+                                 log_dir) == NK_OK);
+    snprintf(path, sizeof(path), "%s.release", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "wb");
+        assert(f != NULL);
+        fclose(f);
+    }
+    uint64_t deadline = route_now_ms() + 30000u;
+    while (session->is_building && route_now_ms() < deadline) {
+        package_builder_poll(session, route_now_ms());
+        if (session->is_building) route_pause_ms(10);
+    }
+    assert(!session->is_building);
+    assert(session->exit_code == 0);
+    snprintf(path, sizeof(path), "%s.args", session->progress_file_path);
+    {
+        FILE *f = fopen(path, "rb");
+        assert(f != NULL);
+        size_t n = fread(args, 1, args_size - 1u, f);
+        args[n] = '\0';
+        fclose(f);
+    }
+    static const char *const suffixes[] = {"", ".speed", ".release", ".args"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        snprintf(path, sizeof(path), "%s%s", session->progress_file_path, suffixes[i]);
+        nk_remove_utf8(path);
+    }
+}
+
+/* Build for Android (#3956): a session that names the Nakagawa APK runs nk_cli.py with
+ * --target android --android-apk <apk>, asks for no enhancement package even when the entry
+ * has one, and logs to its own build_<disc>_android.log. A PC build's command line is the one
+ * it was before, argument for argument. Failing before: the session had no APK to name, and
+ * the command line carried --experimental-60hz and no target. */
+static void test_android_export_reaches_the_child(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a build for Android names its target and APK\n");
+    char self[NK_MAX_PATH];
+    char log_dir[NK_MAX_PATH];
+    char user_data_root[NK_MAX_PATH];
+    char apk[NK_MAX_PATH];
+    char args[4096];
+    char expected[4096];
+    const char *root = native_test_get_root();
+    const char sep = nk_platform_path_separator();
+    assert(s_self_executable && s_self_executable[0]);
+    assert(nk_platform_absolute_path(s_self_executable, self, sizeof(self)));
+    assert(root && root[0]);
+    snprintf(log_dir, sizeof(log_dir), "%s%candroid-export-logs", root, sep);
+    snprintf(user_data_root, sizeof(user_data_root), "%s%candroid-export-data", root, sep);
+    snprintf(apk, sizeof(apk), "%s%cSynthetic Nakagawa%cnakagawa-android-arm64.apk", root,
+             sep, sep);
+
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_progress.jsonl\n--log-file\n%s%cbuild_TEST80008.log\n"
+             "--user-data-root\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root);
+    assert(strcmp(args, expected) == 0);
+
+    package_builder_init_session(&session, "TEST80008", "Android Export Probe");
+    session.build_speed = PACKAGE_BUILD_SPEED_BALANCED;
+    snprintf(session.enhancement_package_id, sizeof(session.enhancement_package_id), "%s",
+             "test80008-60hz");
+    snprintf(session.android_apk_path, sizeof(session.android_apk_path), "%s", apk);
+    run_probe_build(&session, self, user_data_root, log_dir, args, sizeof(args));
+    snprintf(expected, sizeof(expected),
+             "build-package\nTEST80008\n--build-speed\nbalanced\n--progress-json\n"
+             "%s%cbuild_TEST80008_android_progress.jsonl\n--log-file\n"
+             "%s%cbuild_TEST80008_android.log\n--user-data-root\n%s\n"
+             "--target\nandroid\n--android-apk\n%s\n",
+             log_dir, sep, log_dir, sep, user_data_root, apk);
+    assert(strcmp(args, expected) == 0);
+    assert(strstr(args, "--experimental-60hz") == NULL && strstr(args, "--ace-cull") == NULL);
 }
 
 static bool session_output_has(const PackageBuildSession *session, const char *needle) {
@@ -2493,6 +2746,7 @@ int main(int argc, char *argv[]) {
     test_bootstrap_start_refuses_a_running_worker();
 #endif
     test_build_speed_reaches_the_child();
+    test_android_export_reaches_the_child();
     test_output_line_circular_buffer();
     test_python_candidate_validation();
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
@@ -2511,6 +2765,12 @@ int main(int argc, char *argv[]) {
     test_remove_downloaded_tools_preserves_other_app_data();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+#if !defined(__ANDROID__)
+    test_release_install_runs_only_its_own_python();
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "
+         "the app's own libnk_python.so, which the Python probe cases above cover");
+#endif
     test_prereq_package_record_required();
 #if defined(_WIN32) || defined(_WIN64)
     test_native_download_verification();

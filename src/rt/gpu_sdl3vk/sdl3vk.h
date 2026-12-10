@@ -33,6 +33,23 @@ int  sdl3vk_init(const char *title);
 /* Whether the running Vulkan presenter selected a CPU device. */
 bool sdl3vk_uses_cpu(void);
 
+/* Missing capabilities for this run, one bit per NkRenderFeature (nk_shared_helpers.h).
+ * Only a live device and requested GPU GE path report them; GPU T&L capabilities are
+ * included only when requested. Anisotropy and destination reads follow their init choices. */
+uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked);
+
+/* Queried support and the pure request policy used by that getter. Like the present-mode
+ * picker, this stays Vulkan-free so synthetic device cases need no window or driver. */
+typedef struct Sdl3VkFeatureSupport {
+    bool extensions_known;
+    bool float_controls, denorm_preserve_f32;
+    bool interlock, pixel_interlock, fragment_stores_atomics, rgba8_storage;
+    bool sampler_anisotropy;
+    float max_sampler_anisotropy;
+} Sdl3VkFeatureSupport;
+uint32_t sdl3vk_missing_features_for(const Sdl3VkFeatureSupport *support, bool gpu_ge_asked,
+                                     bool gpu_tnl_asked, int requested_af, bool interlock_asked);
+
 /* Raise the initialized SDL window. On Windows, also request OS foreground activation. */
 bool sdl3vk_raise_window(void);
 
@@ -160,6 +177,16 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
 /* Whether the blit destination leaves any swapchain pixels to clear before presenting. */
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh);
 
+/* Whether the game window is made fullscreen (#4001), for the SR_FULLSCREEN value (Settings >
+ * Fullscreen) and whether the host is Android. On a desktop the setting chooses: set and not 0
+ * is fullscreen, anything else a window. On Android the game always takes the whole screen,
+ * whatever the setting says: a phone has nothing else to share it with, and SDL's Android layer
+ * turns a fullscreen window into immersive mode: the status and navigation bars are hidden (a
+ * swipe from an edge shows them for a moment), and the window covers the whole display, the
+ * bars' places and any display cutout included. The picture is then fitted to that whole
+ * window by the present scaling, as on a desktop's fullscreen. */
+int sdl3vk_wants_fullscreen(const char *value, int android);
+
 /* In-game performance HUD control (F3 / SR_HUD=1) */
 int  sdl3vk_hud_is_enabled(void);
 void sdl3vk_hud_set_enabled(int enabled);
@@ -281,6 +308,9 @@ void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass);
 
 /* Pumps the SDL event loop without presenting a frame. Returns 0 on quit, 1 otherwise. */
 int  sdl3vk_poll(void);
+/* Nonzero while the game is paused (the pause overlay): the display may sleep then, as it may
+ * while the window is minimised; in play the game keeps it awake (#3750). */
+void sdl3vk_set_play_paused(int paused);
 
 /* Present one 480x272 frame. px points to 480*272 little-endian BGRA words (the same
  * packing gui.c already produces for StretchDIBits: (r<<16)|(g<<8)|b). Pumps the SDL

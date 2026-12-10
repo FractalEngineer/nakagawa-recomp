@@ -81,6 +81,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #endif
 #include "flash0_font.h"        /* flash0: font device: slot binding seam */
 #include "../core/nk_font.h"    /* owner font import/cache path */
+#include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
 #include "audio_resample.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
@@ -327,6 +328,7 @@ extern int sr_hle_test_data_state(void);
 extern size_t sr_hle_test_data_entry_count(void);
 extern int sr_hle_test_data_key_seen(const char *key_prefix);
 extern void sr_hle_test_data_reset(int pace_ms);
+extern void sr_hle_test_saves_claims_reset(void);
 extern void sr_hle_test_data_set_archive_walk_hook(void (*hook)(const wchar_t *dir));
 extern unsigned long long sr_hle_test_data_phase_ms(unsigned int phase);
 
@@ -559,21 +561,22 @@ static uint8_t *g_mem_base;
 
 uint32_t g_sr_debug;
 SrMemWatch g_sr_mem_watches[SR_MAX_MEM_WATCHES];
-int g_sr_mem_watch_count;
-int g_sr_heap_watch;
+int g_sr_mem_watch_count_storage;
+atomic_uint_least32_t g_sr_store_armed;
+int g_sr_heap_watch_storage;
 int g_sr_metadata_watch;
 uint32_t g_sr_mem_watch_context_pc = 0;
 unsigned g_sr_mem_watch_context_limit = 0;
 unsigned g_sr_mem_watch_context_count = 0;
 int g_sr_mem_watch_context_fpr = -1;
 uint32_t g_sr_mem_watch_context_fpr_value = 0;
-uint32_t g_sr_store_context_pc = 0;
+uint32_t g_sr_store_context_pc_storage = 0;
 unsigned g_sr_store_context_count = 0;
 unsigned g_sr_store_context_limit = 0;
 int g_sr_store_context_mem_gpr = -1;
 uint32_t g_sr_store_context_mem_offset = 0;
 unsigned g_sr_store_context_mem_words = 0;
-int g_sr_last_writer_enabled = 0;
+int g_sr_last_writer_enabled_storage = 0;
 void sr_note_mem_write(uint32_t addr, uint32_t width, uint32_t val, uint32_t pc) {
     (void)addr; (void)width; (void)val; (void)pc;
 }
@@ -1108,6 +1111,8 @@ static uint8_t s_psmf_synthetic[2048u + 21u];
 static uint32_t s_psmf_synthetic_size;
 static int s_psmf_synthetic_enabled;
 static int s_umd_io_synthetic_enabled;
+static const uint32_t s_pgd_fixture_lba = 47u;
+static const uint8_t s_pgd_fixture[0x90] = {0u, 'P', 'G', 'D'};
 static int s_umd_io_ms0_alias_enabled;
 static const char *const s_psmf_synthetic_path = "disc0:/media/synthetic.psmf";
 /* Disc files the module-identity test loads by path, present only while it asks: the
@@ -1132,6 +1137,12 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
                 return 0;
             }
         }
+    }
+    if (s_umd_io_synthetic_enabled && guest_path &&
+        strcmp(guest_path, "disc0:/synthetic-pgd.bin") == 0) {
+        if (out_lba) *out_lba = s_pgd_fixture_lba;
+        if (out_size) *out_size = sizeof(s_pgd_fixture);
+        return 0;
     }
     if (s_umd_io_synthetic_enabled && guest_path) {
         static const char *const paths[] = {
@@ -1176,6 +1187,8 @@ static atomic_uint s_umd_synthetic_reads;   /* reads of the synthetic disc */
 static uint8_t umd_synthetic_byte(uint64_t position) {
     static const uint8_t pvd[8] = {0x01u, 'C', 'D', '0', '0', '1', 0x01u, 0x00u};
     const uint64_t sector = position / 2048u, offset = position % 2048u;
+    if (sector == s_pgd_fixture_lba && offset < sizeof(s_pgd_fixture))
+        return s_pgd_fixture[offset];
     if (sector == 16u && offset < sizeof(pvd)) return pvd[offset];
     return (uint8_t)(sector * 31u + offset * 7u + 1u);
 }
@@ -1944,7 +1957,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
      * libfont entry owns its own readiness there. */
     expect(getenv("SR_REAL_MODULE_START") == NULL,
            "libfont gate: the default configuration leaves SR_REAL_MODULE_START unset");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(libfont_start_call(&cpu, uid) == uid,
            "libfont StartModule enters the translated guest module_start");
     int startup_ready = s_synth_libfont_start_calls == 1u &&
                         MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u;
@@ -2012,7 +2025,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                    sr_hle_test_started_export(SYNTH_LIBFONT_EXPORT_NID) == 0u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 0x5Au,
                "libfont reload links its export at the same base, unauthorized, with no readiness");
-        expect(libfont_start_call(&cpu, reloaded) == 0u &&
+        expect(libfont_start_call(&cpu, reloaded) == reloaded &&
                    s_synth_libfont_start_calls == 2u &&
                    MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
                "the reloaded libfont runs its translated module_start once, at the same base");
@@ -2057,7 +2070,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t without_stop = sr_hle_test_load_module(&cpu);
     uint32_t starts_without_stop = s_synth_libfont_start_calls;
     uint32_t stops_without_stop = s_synth_libfont_stop_calls;
-    expect(without_stop != 0u && libfont_start_call(&cpu, without_stop) == 0u &&
+    expect(without_stop != 0u && libfont_start_call(&cpu, without_stop) == without_stop &&
                s_synth_libfont_start_calls == starts_without_stop + 1u,
            "libfont no-stop PRX still runs its declared module_start");
     memset(&cpu, 0, sizeof(cpu));
@@ -2079,7 +2092,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_on = sr_hle_test_register_module("libfont.prx", base + 0x70u, 0u);
     uint32_t starts_before = s_synth_libfont_start_calls;
     expect(uid_on != 0u, "libfont gate: a second libfont handle is registered");
-    expect(libfont_start_call(&cpu, uid_on) == 0u &&
+    expect(libfont_start_call(&cpu, uid_on) == uid_on &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "SR_REAL_MODULE_START=1 runs the translated libfont module_start");
 
@@ -2093,7 +2106,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                                                      base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper != 0u, "libfont gate: an upper-case LIBFONT.PRX handle is registered");
-    expect(libfont_start_call(&cpu, uid_upper) == 0u &&
+    expect(libfont_start_call(&cpu, uid_upper) == uid_upper &&
                s_synth_libfont_start_calls == starts_before + 1u,
            "an upper-case LIBFONT.PRX runs the translated libfont module_start by default");
     sr_hle_test_module_reset();
@@ -2101,7 +2114,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
         sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/MYLIBFONT.PRX", base + 0x70u, 0u);
     starts_before = s_synth_libfont_start_calls;
     expect(uid_upper_lookalike != 0u &&
-               libfont_start_call(&cpu, uid_upper_lookalike) == 0u &&
+               libfont_start_call(&cpu, uid_upper_lookalike) == uid_upper_lookalike &&
                s_synth_libfont_start_calls == starts_before,
            "an upper-case name that only ends in LIBFONT.PRX does not take the libfont gate");
 
@@ -2141,7 +2154,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
            "a repeated kill-switched libfont StartModule keeps failing closed");
 
     hle_test_setenv("SR_REAL_MODULE_START", "1");
-    expect(libfont_start_call(&cpu, uid_off) == 0u &&
+    expect(libfont_start_call(&cpu, uid_off) == uid_off &&
                s_synth_libfont_start_calls == starts_before + 1u &&
                MEM_R32(SYNTH_LIBFONT_READY_WORD) == 1u,
            "translated startup can establish readiness after a refused attempt");
@@ -2164,7 +2177,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     uint32_t uid_lookalike = sr_hle_test_register_module("mylibfont.prx.bak",
                                                          base + 0x70u, 0u);
     expect(uid_lookalike != 0u, "libfont gate: a look-alike module name is registered");
-    expect(libfont_start_call(&cpu, uid_lookalike) == 0u &&
+    expect(libfont_start_call(&cpu, uid_lookalike) == uid_lookalike &&
                s_synth_libfont_start_calls == starts_before,
            "a module whose name only contains libfont.prx does not take the libfont gate");
     expect(sr_hle_test_libfont_startup_stops() == stops_before + 4u,
@@ -2734,7 +2747,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_module_code_is_bound(&s_rt_alpha_code, &base) &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == base + RT_QUERY,
            "runtime placement: the shadowing export registers at the placed address");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 0u && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: by default a host-served module's start leaves the host handler");
@@ -2753,7 +2766,7 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: before module start the shadowed import reaches host HLE");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 1u &&
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == base + RT_QUERY &&
                rt_shadow_import() == RT_START_MARK,
@@ -2864,7 +2877,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
                s_rt_param_start_calls == 0u,
            "start thread: a start option with an illegal attribute is refused before "
            "module_start runs");
-    expect(rt_start_with_option(uid, 0u) == 0u && s_rt_param_start_calls == 1u &&
+    expect(rt_start_with_option(uid, 0u) == uid && s_rt_param_start_calls == 1u &&
                rt_param_thread_is(0x28u, 0x8000u, 0x80004000u) &&
                s_rt_param_start_gp == base + RT_GP_LINK,
            "start thread: module_start runs at the declared priority, stack size and "
@@ -2876,7 +2889,7 @@ static void test_runtime_placed_start_thread_parameter(const char *alpha_guest,
     uid = rt_load(alpha_guest, 0u);
     rt_write_sm_option(20u, 2u, 0x10000u, 0x30u, 0x00002000u);
     expect(uid != 0u && (uid & 0x80000000u) == 0u &&
-               rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == 0u &&
+               rt_start_with_option(uid, RT_STOP_OPTION_ADDR) == uid &&
                s_rt_param_start_calls == 2u &&
                rt_param_thread_is(0x30u, 0x10000u, 0x80006000u),
            "start thread: a start option's priority and stack size win over the declared "
@@ -2957,13 +2970,13 @@ static void test_runtime_placed_guest_owned_library(void) {
         uint32_t answer = rt_shadow_import();
         out = rt_capture_end();
         if (!kill_switch) {
-            expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+            expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                        sr_hle_test_started_export(RT_HLE_SHADOW_NID) == base + RT_QUERY &&
                        answer == RT_OWNED_MARK,
                    "guest-owned library: by default the module starts and its export runs "
                    "instead of the host handler");
         } else {
-            expect(started == 0u && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
+            expect(started == uid && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                        answer == RT_HLE_SHADOW_HOST,
                    "guest-owned library: SR_REAL_MODULE_START=0 keeps the host handler");
         }
@@ -3034,13 +3047,13 @@ static void test_runtime_placed_guest_owned_mpeg(void) {
         uint32_t answer = rt_owned_mpeg_import();
         out = rt_capture_end();
         if (!kill_switch) {
-            expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+            expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                        sr_hle_test_started_export(RT_OWNED_MPEG_NID) == base + RT_QUERY &&
                        answer == RT_OWNED_MARK,
                    "guest-owned sceMpeg: by default the module starts and its export runs "
                    "instead of the host handler");
         } else {
-            expect(started == 0u && sr_hle_test_started_export(RT_OWNED_MPEG_NID) == 0u &&
+            expect(started == uid && sr_hle_test_started_export(RT_OWNED_MPEG_NID) == 0u &&
                        answer == RT_OWNED_MPEG_HOST,
                    "guest-owned sceMpeg: SR_REAL_MODULE_START=0 keeps the host handler");
         }
@@ -3113,7 +3126,7 @@ static void test_runtime_placed_upper_case_libfont(void) {
     uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
     uint32_t answer = rt_libfont_import();
     out = rt_capture_end();
-    expect(started == 0u && strstr(out, "host HLE serves") == NULL &&
+    expect(started == uid && strstr(out, "host HLE serves") == NULL &&
                strstr(out, "module declares no start routine; exports linked") != NULL &&
                sr_hle_test_started_export(RT_LIBFONT_NID) == base + RT_QUERY &&
                answer == RT_OWNED_MARK,
@@ -3279,7 +3292,7 @@ static void test_runtime_placed_modules(void) {
     MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
     MEM_W32(RT_ARG_ADDR, 0x0a1b2c3du);
     MEM_W32(RT_ARG_ADDR + 4u, 0x4e5f6071u);
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 8u, RT_ARG_ADDR, RT_STATUS_ADDR) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 8u, RT_ARG_ADDR, RT_STATUS_ADDR) == uid &&
                s_rt_start_calls == 1u,
            "runtime placement: StartModule runs the translated module_start by default");
     expect(s_rt_start_gp == base + RT_GP_LINK,
@@ -3353,7 +3366,7 @@ static void test_runtime_placed_modules(void) {
     expect(uid != 0u && sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted &&
                MEM_R32(base + RT_BSS_MARK) == 0u && MEM_R32(base + RT_DATA_PTR) == base + RT_QUERY,
            "runtime placement: a reload reuses the released range and re-lays the image out");
-    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                s_rt_start_calls == 2u &&
                rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -3408,7 +3421,7 @@ static void test_runtime_placed_modules(void) {
     expect(beta != 0u && (beta & 0x80000000u) == 0u &&
                strstr(out, "GUEST_MODULE_HOST_SERVED: optional module rt-beta.prx") != NULL,
            "runtime placement: an absent optional module loads as host-served");
-    expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == 0u &&
+    expect(rt_lifecycle(sr_hle_test_start_module, beta, 0u, 0u, 0u) == beta &&
                rt_lifecycle(sr_hle_test_stop_module, beta, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, beta, 0u, 0u, 0u) == 0u &&
                sr_hle_test_module_count() == 0u,
@@ -3500,7 +3513,7 @@ static void test_runtime_placed_modules(void) {
         expect(marker != NULL && fd < 64u && uid != 0u && (uid & 0x80000000u) == 0u &&
                    modules_after_load == 1u,
                "runtime placement: LoadModuleByID of an undeclared path records the module");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
                    sr_hle_test_module_count() == 0u,
@@ -3622,6 +3635,31 @@ static void test_runtime_placed_modules(void) {
                            strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") != NULL,
                        "runtime placement: LoadExec with no dialog passes the dialog check");
             }
+            /* The declared program's staged file is not the translated module: one named stop
+             * naming the file, not its path, instead of an error the title retries. */
+            {
+                FILE *capture = NULL;
+                int saved_fd = -1;
+                const uint32_t stops = sr_hle_test_unmodelled_stops();
+                expect(write_runtime_module_prx(alpha_path, 2u),
+                       "runtime placement: the declared program's file is replaced by other bytes");
+                int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+                memset(&lc, 0, sizeof(lc));
+                lc.r[4] = RT_PATH_ADDR;
+                const uint32_t rc = sr_syscall(&lc, NID_SCE_KERNEL_LOAD_EXEC);
+                log[0] = '\0';
+                if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+                expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                           strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PROGRAM_SOURCE_REFUSED") != NULL &&
+                           strstr(log, "program 'RT_ALPHA.PRX'") != NULL &&
+                           strstr(log, "the run stops here") != NULL &&
+                           strstr(log, "ms0:/NKRT") == NULL &&
+                           strstr(log, "LOAD_EXEC_SCHEDULER_UNAVAILABLE") == NULL,
+                       "runtime placement: LoadExec of a declared program whose file differs from the "
+                       "translation is one named stop naming the program's file");
+                expect(write_runtime_module_prx(alpha_path, 1u),
+                       "runtime placement: the declared program's translated file is restored");
+            }
         }
         /* The program a LoadExec boots decides from then on: the disc title replaced by
          * its ms0: program (the manifest's required runtime module) may load from ms0:. */
@@ -3682,7 +3720,7 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_alpha_code, &base) && base == predicted,
                "runtime placement: a cwd-relative LoadModule path places the declared module");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_start_calls == 1u,
                "runtime placement: the cwd-relative module runs its translated module_start");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
@@ -3742,13 +3780,40 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                    sr_module_code_is_bound(&s_rt_nostart_code, &nostart_base),
                "runtime placement: a module without a start routine loads");
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
         rt_capture_begin();
-        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+        uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR);
         out = rt_capture_end();
-        expect(started == 0u && s_rt_start_calls == starts &&
+        /* The start answers with the module's UID, as the PSP does (PSP-HLE-SELFSTOP-001):
+         * Persona 3 Portable starts a start-less library and takes an answer of 0 or less as a
+         * failure, unloads it and retries forever. MUTANT: return 0 from this start path --
+         * started == uid fails. */
+        expect(started == uid && (int32_t)started > 0 && s_rt_start_calls == starts &&
                    strstr(out, "GUEST_MODULE_BOUNDARY") == NULL &&
                    sr_hle_test_started_export(RT_EXPORT_NID) == nostart_base + RT_QUERY,
-               "runtime placement: a start-less module starts by linking its exports, running nothing");
+               "runtime placement: a start-less module starts by linking its exports, running nothing, "
+               "and the start answers with its UID");
+        /* The start writes status 0 (PSP-HLE-MODULE-NOSTART-001 nostart-start, PSP-3000 6.61).
+         * MUTANT: leave the status word unwritten -- the preset 0xFFFFFFFF stays and this fails. */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0u,
+               "runtime placement: the start of a start-less module writes status 0");
+        /* PSP-HLE-MODULE-NOSTART-001 (PSP-3000 6.61): a second start of a start-less module is
+         * SCE_KERNEL_ERROR_ERROR, and an unload while it is started is NOT_REMOVABLE and leaves
+         * it loaded, its module_stop not run.
+         * MUTANT: answer the second start with ALREADY_STARTED -- the first check fails.
+         * MUTANT: refuse the started unload with ALREADY_LOADED -- the second check fails. */
+        MEM_W32(RT_STATUS_ADDR, 0xFFFFFFFFu);
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, RT_STATUS_ADDR) == 0x80020001u &&
+                   s_rt_start_calls == starts,
+               "runtime placement: a second start of a start-less module is SCE_KERNEL_ERROR_ERROR");
+        /* MUTANT: write status 0 on the refused second start -- the preset changes and this
+         * fails (nostart-start-twice measured no write). */
+        expect(MEM_R32(RT_STATUS_ADDR) == 0xFFFFFFFFu,
+               "runtime placement: a refused second start of a start-less module writes no status");
+        expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0x80020138u &&
+                   s_rt_stop_calls == stops &&
+                   sr_module_code_is_bound(&s_rt_nostart_code, NULL),
+               "runtime placement: a started start-less module is not removable and stays loaded");
         expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    s_rt_stop_calls == stops + 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
@@ -3846,7 +3911,7 @@ static void test_runtime_placed_modules(void) {
                "runtime placement: a fixed-address module is laid out at its link address");
         expect(sr_alloc_block_at(link, 0x100u, "overlap") == 0xFFFFFFFFu,
                "runtime placement: the fixed module owns its link range in the partition");
-        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == 0u &&
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    s_rt_fixed_start_calls == 1u &&
                    rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
@@ -4137,7 +4202,7 @@ static void test_module_identity_is_its_export_table(void) {
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
         snprintf(what, sizeof(what), "module identity: starting %s runs no entry", lookalikes[i]);
-        expect(sr_hle_test_start_module(&cpu) == 0u, what);
+        expect(sr_hle_test_start_module(&cpu) == uid, what);
     }
     s_identity_disc_files_enabled = 0;
     sr_hle_test_module_reset();
@@ -4558,6 +4623,68 @@ static void test_enhancement_logic_speed(void) {
     expect(!sr_enhancement_logic_slowed(NULL),
            "logic speed: a second without updates restarts the count instead of adding to it");
     sr_enhancement_register_updates(NULL);
+}
+
+/* A timing package's activation (#3946) is what evidence policy reads. Before it, the bundle has
+ * no enhancements block; sr_timing_package_activate, which the generated startup calls when
+ * SR_EXPERIMENTAL_60HZ=1 turns a timing package on, sets the switch the acceptance checkpoint
+ * (gui.c) refuses on, writes the timing_active boot event tools/boot_gate.py refuses on and stamps
+ * the bundle's runtime.enhancements with the package's id. */
+static int timing_selftest_read(const char *path, char *text, size_t cap) {
+    FILE *file = fopen(path, "rb");
+    size_t got = file ? fread(text, 1u, cap - 1u, file) : 0u;
+    if (file) fclose(file);
+    text[got] = '\0';
+    return got > 0u;
+}
+
+static void test_timing_package_activation(void) {
+    const char *output = HLE_BUILD_ROOT "/timing_package_flight_selftest.json";
+    const char *events_path = HLE_BUILD_ROOT "/timing_package_events_selftest.txt";
+    static char text[16384];
+
+    nk_platform_mkdir_p(HLE_BUILD_ROOT);
+    remove(output);
+    remove(events_path);
+    g_timing_package_on = 0;
+    sr_flight_set_timing_package(NULL);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) && strstr(text, "\"enhancements\"") == NULL,
+           "timing package: before activation the bundle carries no enhancements block");
+    remove(output);
+    sr_flight_test_disable();
+
+    hle_test_setenv("SR_BOOT_EVENT_FILE", events_path);
+    sr_timing_package_activate("synth.timing.60hz");
+    hle_test_setenv("SR_BOOT_EVENT_FILE", NULL);
+    expect(g_timing_package_on == 1, "timing package: activation sets the run's timing switch");
+    expect(timing_selftest_read(events_path, text, sizeof(text)) &&
+               strstr(text, "BOOT_EVENT phase=timing_active package=synth.timing.60hz") == text,
+           "timing package: activation writes the timing_active boot event");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: the bundle's runtime block names the active package");
+    remove(output);
+    /* Ace with a timing package is the launcher's usual enhanced pair: both names, one block,
+     * with the separator between them that keeps the bundle valid JSON (#3946 review). */
+    sr_flight_set_enhancements("v1;hz=60");
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    sr_flight_exit(0u);
+    expect(timing_selftest_read(output, text, sizeof(text)) &&
+               strstr(text, "\"enhancements\": {\"ace\": \"v1;hz=60\", "
+                            "\"timing\": \"synth.timing.60hz\"}, ") != NULL,
+           "timing package: beside Ace, the bundle names both, separated");
+    sr_flight_set_enhancements(NULL);
+    remove(output);
+    remove(events_path);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+    sr_flight_set_timing_package(NULL);
+    g_timing_package_on = 0;
 }
 
 /* Save states (#2146): while a load replays, nothing is proven until the state's checkpoint
@@ -5526,6 +5653,89 @@ static void test_io_memory_stick_cells_through_syscall(void) {
 #define IOCTL_DISC0_PRE          8u
 #define IOCTL_DISC0_SENTINEL     0xa5a5a5a5u
 #define IOCTL_DISC0_OUT_OF_RANGE 0x80010005u
+
+/* The public runtime refuses a PGD setup on a disc-backed descriptor without
+ * reading the file or changing its position. The fixture has only a format marker. */
+extern void sr_hle_test_set_pgd_keys_available(int available);
+extern unsigned sr_hle_test_pgd_host_header_reads(void);
+static void test_io_ioctl_pgd_unavailable(void) {
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, "disc0:/synthetic-pgd.bin", 0x40000001u);
+    expect(fd >= 3u && fd < 64u, "PGD boundary: synthetic protected open produces a descriptor");
+    if (fd < 3u || fd >= 64u) {
+        s_umd_io_synthetic_enabled = 0;
+        return;
+    }
+
+    uint32_t high = UINT32_MAX;
+    expect(ms_cell_seek64(fd, 8, 0u, &high) == 8u && high == 0u,
+           "PGD boundary: the test starts at byte eight");
+    const unsigned reads = atomic_load(&s_umd_synthetic_reads);
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "PGD boundary: capture production diagnostics");
+    uint32_t rc[2];
+    for (unsigned attempt = 0; attempt < 2u; attempt++) {
+        CpuState cpu = {0};
+        cpu.r[4] = fd;
+        cpu.r[5] = 0x04100001u;
+        cpu.r[6] = MS_CELL_IOCTL_IN;
+        cpu.r[7] = 16u;
+        rc[attempt] = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    }
+    char output[2048] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    expect(rc[0] == 0x80510204u && rc[1] == 0x80510204u,
+           "PGD boundary: setup refuses with the established guest error");
+    if (capturing) {
+        const char *notice = strstr(output, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:");
+        expect(notice && !strstr(notice + 1, "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE:"),
+               "PGD boundary: two refused requests produce one named diagnostic");
+    }
+    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
+           "PGD boundary: refusal leaves the file untouched");
+
+    /* With a backend that reports its keys available (the selftest seam: it answers "available"
+     * and nothing else), a disc-backed descriptor has no host file to read the header from: the
+     * setup refuses with the same error, names no unavailable backend, reads nothing and keeps
+     * the position. MUTANT: drop `if (!f->host) return 0x80510204u;` -- the setup tries to read
+     * the header through a NULL host file (the header-read count moves). */
+    const unsigned header_reads = sr_hle_test_pgd_host_header_reads();
+    sr_hle_test_set_pgd_keys_available(1);
+    capture = NULL;
+    saved_fd = -1;
+    const int capturing2 = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing2, "PGD boundary: capture production diagnostics with keys available");
+    uint32_t rc_keys;
+    {
+        CpuState cpu = {0};
+        cpu.r[4] = fd;
+        cpu.r[5] = 0x04100001u;
+        cpu.r[6] = MS_CELL_IOCTL_IN;
+        cpu.r[7] = 16u;
+        rc_keys = sr_syscall(&cpu, NID_IO_IOCTL_DISC0);
+    }
+    char output2[2048] = "";
+    if (capturing2) hle_data_stderr_capture_end(capture, saved_fd, output2, sizeof(output2));
+    sr_hle_test_set_pgd_keys_available(0);
+    expect(rc_keys == 0x80510204u,
+           "PGD boundary: with keys available a disc-backed setup still refuses with 0x80510204");
+    expect(capturing2 && !strstr(output2, "PGD_SETUP_UNAVAILABLE") && !strstr(output2, "PGD "),
+           "PGD boundary: and names neither an unavailable backend nor a PGD open");
+    expect(sr_hle_test_pgd_host_header_reads() == header_reads,
+           "PGD boundary: and reads no PGD header from a host file it does not have");
+    expect(atomic_load(&s_umd_synthetic_reads) == reads &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 8u && high == 0u,
+           "PGD boundary: and reads nothing and keeps the position");
+    expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u,
+           "PGD boundary: the descriptor closes after refusal");
+    s_umd_io_synthetic_enabled = 0;
+}
 
 static void test_io_ioctl_disc0_seek_range_and_position(void) {
     sr_hle_init();
@@ -6908,12 +7118,14 @@ static void test_fd_namespace(void) {
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
+    test_io_ioctl_pgd_unavailable();
     test_io_open_async_notifies_later_callback();
     test_io_enhancement_data_file();
     test_io_pgd_read_checks();
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can
      * never be reached by allocation, even when the table is exhausted. */
@@ -8964,6 +9176,28 @@ static void test_kernel_import_sweep_explicit_refusals(void) {
                "kernel import sweep refusal has a production registration");
         expect(sr_syscall(&cpu, refused[i].nid) == refused[i].error,
                "kernel import returns its named fail-closed error");
+    }
+    /* A LoadExec of a program the package cannot run stops the run by name, once per call, with
+     * the program's file name and not its whole path: returning an error let a title retry it
+     * forever on a black screen. */
+    {
+        char log[1024];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = outside_package_path;
+        const uint32_t rc = sr_syscall(&cpu, NID_SCE_KERNEL_LOAD_EXEC);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(capturing && rc == 0x80020002u && sr_hle_test_unmodelled_stops() == stops + 1u &&
+                   strstr(log, "UNSUPPORTED_IMPORT: sceKernelLoadExec LOAD_EXEC_PACKAGE_PATH_REFUSED") != NULL &&
+                   strstr(log, "program 'LOADEXEC_B.PRX'") != NULL &&
+                   strstr(log, "the run stops here") != NULL &&
+                   strstr(log, "PSP/GAME/OUTSIDE") == NULL,
+               "sceKernelLoadExec outside the declared package is one named stop naming the program's file");
     }
 }
 
@@ -16045,10 +16279,18 @@ int sr_osk_input(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int 
 /* 1: the presenter draws the keyboard, so the field is answered by the real in-window overlay
  * (src/rt/osk_overlay.c) that the integration test drives through the HLE path. */
 static int s_osk_overlay_mode;
+/* 1: the host can show no keyboard at all (Linux or macOS with no SDL3 keyboard): the real seam
+ * (osk_text_entry.c, osk_win.c) answers SR_OSK_TEXT_UNAVAILABLE at once, leaving `out` alone. */
+static int s_osk_host_unavailable;
+static int s_osk_unavailable_polls;
 
 int sr_osk_text_entry_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
                            uint32_t input_type) {
     if (s_osk_overlay_mode) return sr_osk_overlay_poll(desc, initial, out, cap, input_type);
+    if (s_osk_host_unavailable) {
+        s_osk_unavailable_polls++;
+        return SR_OSK_TEXT_UNAVAILABLE;
+    }
     (void)desc;
     (void)initial;
     (void)input_type;
@@ -16079,6 +16321,8 @@ static void osk_person_reset(void) {
     s_osk_request_open = 0;
     s_osk_person_typing = 0;
     s_osk_native_answer = 1;
+    s_osk_host_unavailable = 0;
+    s_osk_unavailable_polls = 0;
 }
 
 #define OSK_PARAM_ADDR  0x09030000u
@@ -17624,6 +17868,10 @@ static void test_msg_dialog_in_window(void) {
     expect(view->yesno == 1 && view->cursor == 0 && view->error_mode == 0 && view->len == 17 &&
                view->text[0] == 'D' && view->text[16] == '?',
            "the window shows the title's message with Yes and No, the cursor on Yes");
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "Cross before the first message frame writes no answer");
+    sr_dialog_ui_drawn(1);
     int left_running = 0;
     for (int frame = 0; frame < 300; frame++)
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
@@ -17644,6 +17892,7 @@ static void test_msg_dialog_in_window(void) {
     /* 2. Default No puts the cursor on No, and Circle answers No. */
     msg_ui_block(0x2c4u, 0x110u, "Overwrite?");
     expect(msg_ui_open(&cpu) == 2u && view->cursor == 1, "options 0x110: the cursor starts on No");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "Circle answers a yes/no dialog No");
@@ -17652,7 +17901,9 @@ static void test_msg_dialog_in_window(void) {
     /* 3. Option 0x80 on a 708-byte block takes Circle away (PPSSPP-derived, not PSP-measured);
      * a 580-byte block does not carry the rule. */
     msg_ui_block(0x2c4u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the no-cancel V3 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "option 0x80 on a V3 block: Circle does not cancel the dialog");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
@@ -17660,7 +17911,9 @@ static void test_msg_dialog_in_window(void) {
            "the person still answers it with Cross: Yes");
     sr_hle_test_osk_slot_reset();
     msg_ui_block(0x244u, 0x90u, "Choose.");
-    expect(msg_ui_open(&cpu) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
+    expect(msg_ui_open(&cpu) == 2u, "the V2 question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "option 0x80 on a V2 block is not that rule: Circle answers No");
     sr_hle_test_osk_slot_reset();
@@ -17744,6 +17997,7 @@ static void test_msg_dialog_in_window(void) {
     expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) == 0x80110001u &&
                sr_msgdialog_overlay_active() && !sr_savelist_overlay_active(),
            "a savedata InitStart is refused while the message dialog is open, which stays open");
+    sr_dialog_ui_drawn(1);
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && msg_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
                msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
            "the person's answer to the first dialog is still taken after the refusals");
@@ -18171,14 +18425,19 @@ static uint32_t io_devctl_call(CpuState *cpu, uint32_t device, uint32_t command,
     return sr_syscall(cpu, 0x54f5fb11u);
 }
 
-/* #2161: under the deterministic clock the guest sees a fixed virtual card (2 GiB, 32 KiB
- * clusters) minus what the Memory Stick folder holds, whatever the host volume reports. Without
- * the clock the host volume is reported as before.
+/* #2161, #3745: the guest sees a fixed card (65535 clusters of 32 KiB, one short of 2 GiB, #3363)
+ * minus what the Memory Stick
+ * folder holds. Under the deterministic clock that is all, whatever the host volume reports;
+ * without the clock a host volume with less room reports its own smaller free space.
  *
  * MUTANT: io_memstick_capacity skips the deterministic branch -- the two host volumes give the
  *   guest different numbers under the clock and the first check fails. */
 extern int io_memstick_capacity(uint32_t info[5]);
 extern void sr_hle_test_set_host_capacity(const uint32_t info[5]);
+extern void sr_hle_test_fail_host_query(int fails);
+extern int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
+                                   uint64_t *free_clusters);
+static long hle_test_host_file_size(const char *path);
 static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) {
     static const char dir[] = HLE_BUILD_ROOT "/hle_det_memstick";
     static const char sub[] = HLE_BUILD_ROOT "/hle_det_memstick/PSP";
@@ -18195,14 +18454,78 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     expect(hle_test_setenv("SR_MEMSTICK", dir), "the capacity test selects its own Memory Stick folder");
     sr_hle_init();
 
+    const uint32_t host_roomy[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
     s_det_clock = 0;
     sr_hle_test_set_host_capacity(host_a);
-    expect(io_memstick_capacity(got_a) && memcmp(got_a, host_a, sizeof(got_a)) == 0,
-           "without the deterministic clock the host volume is what the guest sees");
+    expect(io_memstick_capacity(got_a) && got_a[0] == 65535u && got_a[1] == 400u &&
+               got_a[2] == 65535u * 64u && got_a[3] == 512u && got_a[4] == 64u,
+           "without the deterministic clock the guest sees the same card, its free space no "
+           "more than the host volume's 400 clusters");
     sr_hle_test_set_host_capacity(host_b);
-    expect(io_memstick_capacity(got_b) && memcmp(got_b, host_b, sizeof(got_b)) == 0 &&
-               memcmp(got_a, got_b, sizeof(got_a)) != 0,
-           "and two host volumes give two different answers");
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 3u,
+           "and a fuller host volume gives less: 3 clusters");
+    sr_hle_test_set_host_capacity(host_roomy);
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u,
+           "a host volume with more room than the card reports the card's own free space");
+
+    /* A host volume whose free space cannot be read gives no guessed figure: the capacity query
+     * and a growing write both answer a host I/O error, after one named stderr line each; a
+     * write that grows nothing needs no figure. Under the clock the host is never asked. The
+     * guest's own sceIoWrite that grows a file gets 0x80010005 and no host byte is written.
+     * MUTANT: the failure branch keeps the card's figure instead of answering the error -- the
+     *   capacity query succeeds and the first check fails.
+     * MUTANT: the failure branch drops its stderr line -- the note check fails.
+     * MUTANT: io_memstick_write_admitted answers 0 (admitted) when the figure cannot be read --
+     *   the guest write returns 1 and the host file holds the byte. */
+    {
+        static const char note[] = "HLE: the host volume of the Memory Stick folder could not be "
+                                   "queried for its free space; answering a host I/O error";
+        static const char grow_guest[] = "ms0:/HOSTQ.BIN";
+        enum { GROW_PATH = 0x09010000u, GROW_BYTE = 0x09020000u };
+        char log[1024], grow_host[512];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        uint64_t need = 0, avail = 0;
+        uint32_t got[5], io_rc = 0u;
+        CpuState io_cpu;
+        log[0] = '\0';
+        fd_host_path(grow_host, sizeof grow_host, grow_guest);
+        remove(grow_host);
+        sr_hle_test_fail_host_query(1);
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int cap_ok = io_memstick_capacity(got);
+        const int grow = io_memstick_card_admits(0u, 1u, &need, &avail);
+        const int same = io_memstick_card_admits(1u, 1u, &need, &avail);
+        fd_set_path(&io_cpu, GROW_PATH, grow_guest);
+        const uint32_t io_fd = sr_hle_test_io_open(&io_cpu);
+        if (io_fd < 64u) {
+            MEM_W8(GROW_BYTE, 0x5au);
+            fd_set_write(&io_cpu, io_fd, GROW_BYTE, 1u);
+            io_rc = sr_hle_test_io_write(&io_cpu);
+            memset(&io_cpu, 0, sizeof io_cpu);
+            io_cpu.r[4] = io_fd;
+            (void)sr_hle_test_io_close(&io_cpu);
+        }
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        expect(!cap_ok, "a failed host free-space query fails the capacity query (no guessed figure)");
+        expect(grow < 0, "and a growing write gets the host I/O answer, not a card-only admission");
+        expect(same == 1, "a write that grows nothing needs no free-space figure");
+        expect(io_fd < 64u, "the host-query case opens a file on the Memory Stick");
+        expect(io_rc == 0x80010005u,
+               "a guest sceIoWrite that grows a file answers 0x80010005 when the host free space "
+               "cannot be read");
+        expect(hle_test_host_file_size(grow_host) == 0,
+               "and that refused write leaves no host byte");
+        remove(grow_host);
+        const char *first = capturing ? strstr(log, note) : NULL;
+        expect(first != NULL && strstr(first + 1, note) != NULL,
+               "each refused answer names the failed host query on stderr");
+        s_det_clock = 1;
+        expect(io_memstick_capacity(got) && got[1] == 65535u,
+               "under the deterministic clock the host is not asked, so its failure changes nothing");
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(0);
+    }
 
     s_det_clock = 1;
     sr_hle_test_set_host_capacity(host_a);
@@ -18211,9 +18534,12 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     expect(io_memstick_capacity(got_b), "a deterministic run reports the virtual card (host B)");
     expect(memcmp(got_a, got_b, sizeof(got_a)) == 0,
            "two different host free-space values give the guest the same capacity under the clock");
-    expect(got_a[0] == 65536u && got_a[1] == 65536u && got_a[2] == 65536u * 64u &&
+    expect(got_a[0] == 65535u && got_a[1] == 65535u && got_a[2] == 65535u * 64u &&
                got_a[3] == 512u && got_a[4] == 64u,
-           "the empty virtual card is 65536 clusters of 64 sectors of 512 bytes, all free");
+           "the empty virtual card is 65535 clusters of 64 sectors of 512 bytes, all free");
+    expect((int32_t)(got_a[0] * got_a[3] * got_a[4]) > 0 &&
+               (int32_t)(got_a[1] * got_a[3] * got_a[4]) > 0,
+           "and its size and free bytes, multiplied as a signed 32-bit count, stay positive (#3363)");
 
     FILE *f = fopen(file_a, "wb");
     expect(f != NULL, "the capacity test writes a file into the Memory Stick folder");
@@ -18221,7 +18547,7 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     f = fopen(file_b, "wb");
     expect(f != NULL, "and one in a subfolder");
     if (f) { fputc(1, f); fclose(f); }
-    expect(io_memstick_capacity(got_b) && got_b[0] == 65536u && got_b[1] == 65536u - 4u - 1u,
+    expect(io_memstick_capacity(got_b) && got_b[0] == 65535u && got_b[1] == 65535u - 4u - 1u,
            "what the run wrote uses space: 100000 bytes is 4 clusters, 1 byte is 1 more");
     sr_hle_test_set_host_capacity(host_a);
     expect(io_memstick_capacity(got_a) && memcmp(got_a, got_b, sizeof(got_a)) == 0,
@@ -18231,6 +18557,220 @@ static void test_memstick_capacity_is_fixed_under_the_deterministic_clock(void) 
     remove(file_b);
     sr_hle_test_set_host_capacity(NULL);
     s_det_clock = 0;
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    reset_fixture();
+}
+
+static long hle_test_host_file_size(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    return size;
+}
+
+/* #3745: the card is the limit. With a card of two clusters (the test seam; the real card has
+ * 65536), sceIoWrite can use exactly the free space the capacity devctl reports; a write that
+ * would need one more cluster answers 0x8001001C (the PSP's no-space errno) and writes no host
+ * byte, while a write inside the space a file already holds still lands. Removing a file makes
+ * room again.
+ *
+ * MUTANT: h_IoWrite skips io_memstick_write_admitted -- the write past the card returns 1 and
+ *   the host file grows past 65536 bytes. */
+extern void sr_hle_test_set_memstick_card_clusters(uint32_t clusters);
+static void test_memstick_card_limits_writes(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CLUSTER = 32768u,
+           NO_FREE_SPACE = 0x8001001cu };
+    static const char dir[] = HLE_BUILD_ROOT "/hle_card_memstick";
+    static const char guest[] = "ms0:/CARD.BIN";
+    static const char other_guest[] = "ms0:/OTHER.BIN";
+    char host[512], other_host[512];
+    uint32_t info[5];
+    CpuState cpu;
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the card test selects its own Memory Stick folder");
+    sr_hle_init();
+    sr_hle_test_set_memstick_card_clusters(2u);
+    s_det_clock = 1;
+    fd_host_path(host, sizeof host, guest);
+    fd_host_path(other_host, sizeof other_host, other_guest);
+    for (uint32_t i = 0; i < 2u * CLUSTER; i++) MEM_W8(PAYLOAD_ADDR + i, (uint8_t)(i * 7u));
+
+    expect(io_memstick_capacity(info) && info[0] == 2u && info[1] == 2u && info[2] == 128u,
+           "an empty two-cluster card reports both clusters free");
+    fd_set_path(&cpu, PATH_ADDR, guest);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "the card test opens a file on the Memory Stick");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, info[1] * CLUSTER - 1u);
+        expect(sr_hle_test_io_write(&cpu) == 2u * CLUSTER - 1u,
+               "a write of all but one byte of the reported free space lands");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == 1u,
+               "and so does the last byte: the free space the guest is told is what it can write");
+        expect(io_memstick_capacity(info) && info[0] == 2u && info[1] == 0u,
+               "the full card reports no free space");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE,
+               "one byte past the card answers 0x8001001C");
+        expect(hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "and no host byte was written");
+
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        cpu.r[5] = 2u * CLUSTER + 100u;
+        cpu.r[6] = 0u;   /* SEEK_SET */
+        expect(sr_hle_test_io_lseek32(&cpu) == 2u * CLUSTER + 100u, "a seek past the end is allowed");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE &&
+                   hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "a write there would grow the file past the card: refused, nothing written");
+
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        cpu.r[5] = 10u;
+        cpu.r[6] = 0u;
+        expect(sr_hle_test_io_lseek32(&cpu) == 10u, "a seek back into the file");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == CLUSTER &&
+                   hle_test_host_file_size(host) == (long)(2u * CLUSTER),
+               "a write inside the clusters the file holds lands on a full card");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the full file closes");
+    }
+
+    fd_set_path(&cpu, PATH_ADDR, other_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "an empty file still opens on the full card");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE && hle_test_host_file_size(other_host) == 0L,
+               "its first byte needs a cluster the card does not have: refused, the file stays empty");
+        expect(remove(host) == 0, "the test removes the full file");
+        expect(io_memstick_capacity(info) && info[1] == 2u, "which frees both clusters");
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == 1u && hle_test_host_file_size(other_host) == 1L,
+               "and the same write now lands");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the second file closes");
+    }
+
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = 0;
+    nk_platform_remove_tree(dir, NULL);
+    hle_test_setenv("SR_MEMSTICK", NULL);
+    reset_fixture();
+}
+
+/* #3745, two edges of the card's write admission.
+ *
+ * 1. A zero-count sceIoWrite on a descriptor that PSP_O_TRUNC cut stores no payload, but it still
+ *    brings the cut bytes back up to the position (io_restore_truncated_gap). On a two-cluster card
+ *    that another file has filled, it must be refused like any write that grows the file; on a
+ *    card with room it restores the gap and returns 0, as before.
+ * 2. Without the deterministic clock, the free space the devctl reports is the smaller of the
+ *    card's and the host volume's, and a write is admitted against the same figure. A host volume
+ *    with 4 KiB free reports no free card cluster, so a first byte, which needs one, is refused.
+ *
+ * MUTANT: h_IoWrite admits only count != 0 -- the zero-count write on the full card returns 0
+ *   and the cut file grows back to 32768 bytes.
+ * MUTANT: io_memstick_card_admits reads io_memstick_card_free instead of the shared figure --
+ *   the first byte on the 4 KiB host lands. */
+static void test_memstick_card_admission_edges(void) {
+    enum { PATH_ADDR = 0x09010000u, PAYLOAD_ADDR = 0x09020000u, CLUSTER = 32768u,
+           NO_FREE_SPACE = 0x8001001cu };
+    static const char dir[] = HLE_BUILD_ROOT "/hle_card_edges_memstick";
+    static const char cut_guest[] = "ms0:/CUT.BIN";
+    static const char fill_guest[] = "ms0:/FILL.BIN";
+    /* 8 free host sectors of 512 bytes, one sector per cluster: 4 KiB, no whole 32 KiB cluster. */
+    static const uint32_t host_4k[5] = { 100000u, 8u, 100000u, 512u, 1u };
+    char cut_host[512], fill_host[512];
+    uint32_t info[5];
+    CpuState cpu;
+    reset_fixture();
+    nk_platform_remove_tree(dir, NULL);
+    nk_platform_mkdir_p(dir);
+    expect(hle_test_setenv("SR_MEMSTICK", dir), "the card-edge test selects its own Memory Stick folder");
+    sr_hle_init();
+    sr_hle_test_set_memstick_card_clusters(2u);
+    s_det_clock = 1;
+    fd_host_path(cut_host, sizeof cut_host, cut_guest);
+    fd_host_path(fill_host, sizeof fill_host, fill_guest);
+    for (uint32_t i = 0; i < 2u * CLUSTER; i++) MEM_W8(PAYLOAD_ADDR + i, (uint8_t)(i * 3u));
+
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);
+    uint32_t fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "the card-edge test creates a file");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == CLUSTER, "which takes one cluster");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "and closes");
+    }
+    fd_set_path(&cpu, PATH_ADDR, cut_guest);   /* PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC */
+    const uint32_t cut = sr_hle_test_io_open(&cpu);
+    expect(cut < 64u && hle_test_host_file_size(cut_host) == 0L,
+           "PSP_O_TRUNC reopens it empty, so both clusters are free");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a second file opens");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 2u * CLUSTER);
+        expect(sr_hle_test_io_write(&cpu) == 2u * CLUSTER && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and fills the card with two clusters");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the filling file closes");
+    }
+    if (cut < 64u) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        cpu.r[5] = CLUSTER;
+        cpu.r[6] = 0u;   /* SEEK_SET */
+        expect(sr_hle_test_io_lseek32(&cpu) == CLUSTER, "the cut descriptor seeks to its old end");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE,
+               "a zero-count write there would bring the cut cluster back: refused on the full card");
+        expect(hle_test_host_file_size(cut_host) == 0L && io_memstick_capacity(info) &&
+                   info[1] == 0u,
+               "and the cut file stays empty: the card is not overfilled");
+        expect(remove(fill_host) == 0, "the test removes the filling file");
+        fd_set_write(&cpu, cut, PAYLOAD_ADDR, 0u);
+        expect(sr_hle_test_io_write(&cpu) == 0u && hle_test_host_file_size(cut_host) == (long)CLUSTER,
+               "with room again the same zero-count write returns 0 and restores the cut bytes");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = cut;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "the cut file closes");
+    }
+
+    remove(cut_host);
+    sr_hle_test_set_memstick_card_clusters(8u);
+    s_det_clock = 0;
+    sr_hle_test_set_host_capacity(host_4k);
+    expect(io_memstick_capacity(info) && info[0] == 8u && info[1] == 0u,
+           "without the clock, a host volume with 4 KiB free reports no free card cluster");
+    fd_set_path(&cpu, PATH_ADDR, fill_guest);
+    fd = sr_hle_test_io_open(&cpu);
+    expect(fd < 64u, "a file opens on the nearly full host volume");
+    if (fd < 64u) {
+        fd_set_write(&cpu, fd, PAYLOAD_ADDR, 1u);
+        expect(sr_hle_test_io_write(&cpu) == NO_FREE_SPACE && hle_test_host_file_size(fill_host) == 0L,
+               "its first byte needs the cluster the guest was told is not there: refused");
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = fd;
+        expect(sr_hle_test_io_close(&cpu) == 0u, "that file closes");
+    }
+
+    sr_hle_test_set_host_capacity(NULL);
+    sr_hle_test_set_memstick_card_clusters(0u);
+    s_det_clock = 0;
+    nk_platform_remove_tree(dir, NULL);
     hle_test_setenv("SR_MEMSTICK", NULL);
     reset_fixture();
 }
@@ -18281,8 +18821,10 @@ static void test_io_devctl_memory_stick(void) {
     expect(max_clusters > 0u && free_clusters <= max_clusters &&
                max_sectors == (uint64_t)max_clusters * sector_count &&
                sector_size > 0u && sector_count > 0u &&
-               (uint64_t)max_clusters * sector_size * sector_count <= UINT32_MAX,
-           "sceIoDevctl capacity output contains bounded host-volume geometry and free clusters");
+               (uint64_t)max_clusters * sector_size * sector_count <= INT32_MAX &&
+               (uint64_t)free_clusters * sector_size * sector_count <= INT32_MAX,
+           "sceIoDevctl capacity output contains the bounded card geometry and free clusters, "
+           "whose byte counts a signed 32-bit reader sees as positive (#3363)");
     expect(io_devctl_call(&cpu, second_device_addr, 0x02425818u,
                           indata_addr, 4u, 0u, 0u) == 0u,
            "sceIoDevctl SCE_PR_GETDEV accepts the fatms0: alias");
@@ -18467,7 +19009,7 @@ static void test_savedata_getsize_free_space(void) {
         measured = measured && getsize_devctl_free_bytes(&after);
         uint64_t lo = before < after ? before : after, hi = before < after ? after : before;
         uint32_t sectors = MEM_R32(GETSIZE_INFO_ADDR + 20u);
-        expect(measured, "the capacity devctl measures the synthetic Memory Stick's host volume");
+        expect(measured, "the capacity devctl measures the synthetic Memory Stick card");
         expect(rc == 0x80110327u, "GETSIZE for a save that does not exist reports RW_NO_DATA");
         expect(MEM_R32(GETSIZE_INFO_ADDR + 0u) == 0u && MEM_R32(GETSIZE_INFO_ADDR + 4u) == 0u &&
                    MEM_R32(GETSIZE_INFO_ADDR + 8u) == 0u && MEM_R32(GETSIZE_INFO_ADDR + 12u) == 0u,
@@ -19170,7 +19712,8 @@ static void dialog_draw_fail_clear_pause(void) {
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
  * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
- * finishes on its following Updates (default button for a message dialog; CANCEL for a save list),
+ * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * CANCEL for a save list),
  * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
 static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_dialog_draw_fail";
@@ -19237,10 +19780,10 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     sr_hle_test_osk_slot_reset();
 
     /* Later message dialog in the same run answers at once even though host is still 1. */
-    msg_ui_block(0x2c4u, 0x110u, "Second question?");
+    msg_ui_block(0x2c4u, 0x10u, "Second question?");
     expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
-           "draw-fail: later message dialog answers at once without opening an overlay");
+           "draw-fail: later cancellable question returns No even if Yes is its default");
     sr_hle_test_osk_slot_reset();
 
     /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
@@ -19344,12 +19887,17 @@ static void dialog_render_drain_keys(void) {
 
 /* Fixed metrics keep the test independent of font files. Supply a real coverage
  * bitmap so the Vulkan backend has glyph quads to record. */
+static int s_msg_render_enqueue_return;
 static bool dialog_render_raster(void *user, int font, int px, uint32_t glyph,
                                  NkUiGlyphBitmap *out) {
     static const uint8_t coverage[6] = {255, 255, 255, 255, 255, 255};
     (void)user;
     (void)font;
     (void)px;
+    if (s_msg_render_enqueue_return) {
+        s_msg_render_enqueue_return = 0;
+        dialog_render_key(SDLK_RETURN);
+    }
     if (glyph == ' ') return false;
     *out = (NkUiGlyphBitmap){
         .pixels = coverage, .width = 2, .height = 3, .pitch = 2, .bearing_y = 3,
@@ -19363,6 +19911,69 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
                                                NkUiGlyphBitmap *out) {
     if (glyph != '?') return false;
     return dialog_render_raster(user, font, px, glyph, out);
+}
+
+/* Use the actual queue and present path, including input polled by the first present and
+ * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
+static int test_message_dialog_renderer(const char *which) {
+    static uint32_t pixels[480u * 272u];
+    const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
+    const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
+    const int truncated = strcmp(which, "msg-truncated") == 0;
+    const int complete = strcmp(which, "msg-success") == 0;
+    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!sdl3vk_init("Synthetic message dialog")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    if (partial_glyphs) text.raster = dialog_render_raster_question_mark;
+    else if (!no_glyphs) text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
+                                           : "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
+           "renderer message: a default-Yes question opens");
+    gui_dialog_render_test_keys();
+    dialog_render_key(SDLK_RETURN);
+    s_msg_render_enqueue_return = complete;
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (complete) {
+        expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
+                   msg_ui_pressed() == 0x5a5a5a5au,
+               "renderer message: keys queued before and during the first complete present are discarded");
+        dialog_render_key(SDLK_RETURN);
+        dialog_render_drain_keys();
+    } else {
+        gui_dialog_render_test_keys();
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: an unreadable question is abandoned");
+        expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
+        s_test_gui_buttons = NK_PSP_BTN_START_BIT;
+        sr_ctrl_sample();
+        expect((osk_latched_buttons(&cpu) & NK_PSP_BTN_START_BIT) != 0u,
+               "renderer message: unreadable question releases the pad");
+    }
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == (complete ? 1u : 2u) &&
+               msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u,
+           complete ? "renderer message: a fresh Return after the full present answers Yes"
+                    : "renderer message: the unreadable question returns No like Circle");
+    sr_hle_test_osk_slot_reset();
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
 }
 
 /* Real SDL queue -> GUI -> Ace UI/Vulkan -> present_common -> utility Update.
@@ -20344,6 +20955,58 @@ static int sdt_all(const char *slot, int v) {
 static uint32_t sdt_fault_load(void) {
     sdt_param(2u /* LOAD */, "NKFAULT", "SLOT", "DATA.BIN");
     return sr_savedata_execute(SDT_PARAM);
+}
+
+/* #3745: a SAVE counts against the card as sceIoWrite does. With an eight-cluster card (the test
+ * seam) that another file fills to one free cluster, a six-member SAVE needs more: it fails with
+ * the full-volume SAVE error, and no save directory or staged file is left behind. Once the file
+ * is gone the same SAVE fits.
+ *
+ * MUTANT: sd_write_new skips io_memstick_card_admits -- the SAVE on the full card returns 0. */
+static void test_savedata_save_respects_the_card(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_card";
+    static uint8_t fill_bytes[7u * 32768u];
+    static const uint32_t roomy_host[5] = { 400000u, 300000u, 25600000u, 512u, 64u };
+    char *old = sdt_root_begin(root);
+    char slot[512], fill[512];
+    uint32_t info[5];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKFAULTSLOT", root);
+    snprintf(fill, sizeof(fill), "%s/FILL.BIN", root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_set_memstick_card_clusters(8u);
+    sr_hle_test_set_host_capacity(roomy_host);
+    expect(sdt_write(fill, fill_bytes, sizeof(fill_bytes)) && io_memstick_capacity(info) &&
+               info[0] == 8u && info[1] == 1u,
+           "a seven-cluster file fills the eight-cluster card to one free cluster");
+    expect(sdt_full_save("NEWSAVE") == 0x80110383u,
+           "a SAVE that needs more than the free cluster answers the full-volume SAVE error");
+    expect(!nk_platform_dir_exists(slot), "and leaves no save directory");
+    expect(io_memstick_capacity(info) && info[1] == 1u &&
+               hle_test_host_file_size(fill) == (long)sizeof(fill_bytes),
+           "no staged byte is left behind and the other file is untouched");
+    expect(remove(fill) == 0, "the test removes the filling file");
+    /* A SAVE whose new files cannot be measured against the host volume (its free space cannot
+     * be read) creates none of them: it fails as a host I/O error, not as a full card.
+     * MUTANT: sd_write_new ignores the failed figure (fits < 0) -- the SAVE answers 0 and the
+     *   save directory appears. */
+    {
+        const int saved_det_clock = s_det_clock;
+        s_det_clock = 0;
+        sr_hle_test_fail_host_query(1);
+        const uint32_t unmeasured = sdt_full_save("NEWSAVE");
+        sr_hle_test_fail_host_query(0);
+        s_det_clock = saved_det_clock;
+        expect(unmeasured == 0x80110385u,
+               "a SAVE whose host free space cannot be read answers the SAVE access error, not "
+               "the full-volume one");
+        expect(!nk_platform_dir_exists(slot), "and creates no save file or directory");
+    }
+    expect(sdt_full_save("NEWSAVE") == 0u && sdt_all(slot, 2),
+           "the same SAVE fits the emptied card");
+    sr_hle_test_set_host_capacity(NULL);
+    sr_hle_test_set_memstick_card_clusters(0u);
+    sdt_root_end(root, old);
 }
 
 /* #1387: a fault at every step of the SAVE transaction leaves the previous save whole, and a
@@ -31182,16 +31845,20 @@ static void test_cancel_release_wake_results(void) {
 
     /* ---- ReleaseWaitThread of a live thread that is not waiting ----------------------
      * PSP-B3-01 measures a waiter, the caller and a deleted thread. A live thread that is
-     * ready, dormant or in a delay the runtime takes inside another call (no guest_delay) is
-     * none of those: it stops by name and keeps its state, and only a uid no live thread
-     * holds answers UNKNOWN_THID.
+     * not waiting answers NOT_WAIT (0x800201A6) and keeps its state: dormant is PSP-recorded
+     * (PSPAutotests e614d1e0 tests/threads/threads/release.expected, "Not waiting" and "Not
+     * started"); ready, ready and suspended, and a delay the runtime takes inside another call
+     * (no guest_delay) are PPSSPP-derived, not PSP-measured. Only a uid no live thread holds
+     * answers UNKNOWN_THID.
      * MUTANT: return UNKNOWN_THID whenever the wake fails -- a live thread reads as deleted.
      * MUTANT: drop the guest_delay test in sched_release_thread_delay -- a runtime-internal
-     *   delay is cut short. */
+     *   delay is cut short.
+     * MUTANT: answer NOT_WAIT for any live state -- the interrupted thread below no longer
+     *   stops by name. */
     {
-        static const struct { int state; const char *what; } cells[] = {
-            { TH_READY, "ready" }, { TH_DORMANT, "dormant" },
-            { TH_WAIT_DELAY, "runtime-internal delayed" },
+        static const struct { int state; int suspended; const char *what; } cells[] = {
+            { TH_READY, 0, "ready" }, { TH_READY, 1, "ready and suspended" },
+            { TH_DORMANT, 0, "dormant" }, { TH_WAIT_DELAY, 0, "runtime-internal delayed" },
         };
         for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
             reset_fixture();
@@ -31199,16 +31866,19 @@ static void test_cancel_release_wake_results(void) {
             TCB *main_t = fixture_thread(0x1e3u, TH_RUNNING, 32);
             main_t->started = 1;
             TCB *target = fixture_thread(0x1e4u, cells[i].state, 40);
+            target->started = cells[i].state != TH_DORMANT;
+            target->suspended = cells[i].suspended;
             s_cur = (int)(main_t - s_tcb);
             const uint32_t stops_before = sr_hle_test_unmodelled_stops();
             memset(&cpu, 0, sizeof cpu);
             cpu.r[4] = target->uid;
             snprintf(msg, sizeof msg,
-                     "ReleaseWaitThread of a live %s thread stops by name, not UNKNOWN_THID",
+                     "ReleaseWaitThread of a live %s thread answers NOT_WAIT and leaves it as it was",
                      cells[i].what);
-            expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-                       sr_hle_test_unmodelled_stops() == stops_before + 1u &&
-                       target->state == cells[i].state,
+            expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0x800201a6u &&
+                       sr_hle_test_unmodelled_stops() == stops_before &&
+                       target->state == cells[i].state &&
+                       target->suspended == cells[i].suspended && !target->wake_result_valid,
                    msg);
             memset(&cpu, 0, sizeof cpu);
             cpu.r[4] = 0x1e5u;
@@ -31216,10 +31886,29 @@ static void test_cancel_release_wake_results(void) {
                      "ReleaseWaitThread of a uid no live thread holds answers UNKNOWN_THID (%s cell)",
                      cells[i].what);
             expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0x80020198u &&
-                       sr_hle_test_unmodelled_stops() == stops_before + 1u,
+                       sr_hle_test_unmodelled_stops() == stops_before,
                    msg);
             s_cur = -1;
         }
+    }
+    /* The kept stop: from an interrupt handler, the thread it interrupted is RUNNING (s_cur is
+     * -1 there, as deliver_vblank leaves it); no source covers it, so it stops by name. */
+    {
+        reset_fixture();
+        sr_hle_init();
+        TCB *interrupted = fixture_thread(0x1e3u, TH_RUNNING, 32);
+        interrupted->started = 1;
+        s_cur = -1;
+        s_servicing_interrupts = 1;
+        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = interrupted->uid;
+        const uint32_t rc = sr_syscall(&cpu, NID_WCR_RELEASE_WAIT);
+        s_servicing_interrupts = 0;
+        expect(rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
+                   sr_hle_test_unmodelled_stops() == stops_before + 1u &&
+                   interrupted->state == TH_RUNNING,
+               "ReleaseWaitThread of the interrupted thread from its handler stops by name");
     }
 }
 
@@ -31270,45 +31959,279 @@ static void rv_end(TCB *t) {
 }
 
 /* ---- TerminateThread and TerminateDeleteThread from an interrupt handler -----------
- * PPSSPP-derived, not PSP-measured: TerminateThread answers ILLEGAL_CONTEXT there with a
- * compiled SDK version of 3.08 or later. An earlier SDK, and TerminateDeleteThread (which
- * PPSSPP lets through), are unmeasured and stop by name; the target is never touched.
+ * PPSSPP-derived, not PSP-measured (no PSP measurement covers either call there):
+ * TerminateThread answers ILLEGAL_CONTEXT with a compiled SDK version of 3.08 or later; with
+ * an earlier SDK, and TerminateDeleteThread with any SDK, a thread the handler did not
+ * interrupt is stopped (and deleted) as from a thread, thread 0 answers ILLEGAL_THID and a
+ * stopped target DORMANT (TerminateThread). TerminateDeleteThread with SDK 3.08 or later and
+ * dispatch disabled stays a named stop. The handler runs with s_cur at -1 on another
+ * coroutine than the target's, as deliver_vblank does.
  * MUTANT: answer ILLEGAL_CONTEXT whatever the SDK version -- the pre-3.08 call no longer
- *   stops by name. MUTANT: drop the interrupt test in h_TerminateDeleteThread -- the call
- *   reaches the scheduler's silent ILLEGAL_CONTEXT. */
+ *   stops its target. MUTANT: restore the scheduler's blanket interrupt refusal -- no target
+ *   is stopped. MUTANT: drop the dispatch test -- the dispatch-disabled cell deletes. */
 extern uint32_t g_sdk_version;
+enum { TI_ILLEGAL_CONTEXT, TI_STOP, TI_TERMINATED, TI_DELETED, TI_ILLEGAL_THID, TI_DORMANT };
 static void test_terminate_from_interrupt_handler(void) {
     const uint32_t saved_sdk = g_sdk_version;
+    static const struct {
+        uint32_t nid; uint32_t sdk; int dispatch_off; int dormant; int zero; int want;
+        const char *what;
+    } cells[] = {
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, 0, 0, TI_ILLEGAL_CONTEXT,
+          "TerminateThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03080000u, 0, 0, 0, TI_ILLEGAL_CONTEXT,
+          "TerminateThread, SDK 3.08" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 0, 0, TI_TERMINATED,
+          "TerminateThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0u, 0, 0, 0, TI_TERMINATED,
+          "TerminateThread, no SDK version" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 1, 0, 0, TI_TERMINATED,
+          "TerminateThread, SDK 3.07, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 1, 0, TI_DORMANT,
+          "TerminateThread, SDK 3.07, dormant target" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 0, 0, 1, TI_ILLEGAL_THID,
+          "TerminateThread, SDK 3.07, thread 0" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 0, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 1, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 6.60, dormant target" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 1, 0, 0, TI_DELETED,
+          "TerminateDeleteThread, SDK 3.07, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, 0, 0, TI_STOP,
+          "TerminateDeleteThread, SDK 6.60, dispatch disabled" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 0, 0, 1, TI_ILLEGAL_THID,
+          "TerminateDeleteThread, SDK 6.60, thread 0" },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char msg[224];
+        TCB *self = wsv_begin();
+        const int self_idx = s_cur;
+        const int start_state = cells[i].dormant ? TH_DORMANT : TH_READY;
+        TCB *target = fixture_thread(0x1e6u, start_state, 40);
+        target->started = !cells[i].dormant;
+        g_sdk_version = cells[i].sdk;
+        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+        if (cells[i].dispatch_off) s_dispatch_enabled = 0;
+        s_cur = -1;                     /* as deliver_vblank leaves it */
+        s_servicing_interrupts = 1;
+        const uint32_t rc = b1_call(cells[i].nid, cells[i].zero ? 0u : target->uid, 0u, 0u, 0u);
+        s_servicing_interrupts = 0;
+        s_cur = self_idx;
+        s_dispatch_enabled = 1;
+        const int stopped = sr_hle_test_unmodelled_stops() != stops_before;
+        int ok = 0;
+        switch (cells[i].want) {
+            case TI_ILLEGAL_CONTEXT:
+                ok = !stopped && rc == 0x80020064u && target->state == TH_READY && !target->deleted;
+                break;
+            case TI_STOP:
+                ok = sr_hle_test_unmodelled_stops() == stops_before + 1u &&
+                     rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED && target->state == TH_READY &&
+                     !target->deleted;
+                break;
+            case TI_TERMINATED:
+                ok = !stopped && rc == 0u && target->state == TH_DORMANT && !target->deleted &&
+                     (uint32_t)target->exit_status == 0x800201acu;
+                break;
+            case TI_DELETED:
+                ok = !stopped && rc == 0u && target->deleted &&
+                     b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x1e6u, 0u, 0u, 0u) ==
+                         0x80020198u;
+                break;
+            case TI_ILLEGAL_THID:
+                ok = !stopped && rc == 0x80020197u && target->state == start_state &&
+                     !target->deleted;
+                break;
+            case TI_DORMANT:
+                ok = !stopped && rc == 0x800201a2u && target->state == TH_DORMANT &&
+                     !target->deleted;
+                break;
+        }
+        snprintf(msg, sizeof msg, "%s from an interrupt handler (rc 0x%08x, state %d, deleted %d)",
+                 cells[i].what, rc, target->state, target->deleted);
+        expect(ok, msg);
+        expect(self->state == TH_RUNNING, "the interrupted caller keeps running");
+        s_cur = -1;
+    }
+    g_sdk_version = saved_sdk;
+}
+
+/* ---- The first answer from an interrupt handler is logged, an error included ---------
+ * docs/ARCHITECTURE.md: a PPSSPP-derived (second-tier) answer logs its first use. In a run
+ * whose first TerminateThread from an interrupt handler (SDK 3.07) answers ILLEGAL_THID for
+ * thread 0, that answer is the logged one, naming the import and the result; the second, DORMANT
+ * for a stopped thread, logs nothing more; TerminateDeleteThread's first answer, ILLEGAL_THID
+ * too, logs its own line. No call here succeeds, so no success-path note can stand in.
+ * MUTANT: answer thread 0 before terminate_intr_answer -- the first capture holds no note. */
+extern void sr_hle_test_reset_terminate_intr_notes(void);
+static void test_terminate_from_interrupt_logs_first_error(void) {
+    const uint32_t saved_sdk = g_sdk_version;
+    char log[1024];
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    TCB *self = wsv_begin();
+    const int self_idx = s_cur;
+    TCB *dormant = fixture_thread(0x1e7u, TH_DORMANT, 40);
+    dormant->started = 0;
+    g_sdk_version = 0x03070000u;
+    sr_hle_test_reset_terminate_intr_notes();
+    const uint32_t stops_before = sr_hle_test_unmodelled_stops();
+    static const struct { uint32_t nid; int zero; uint32_t want; const char *note; } calls[] = {
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 1, 0x80020197u,
+          "PPSSPP-derived, not PSP-measured: sceKernelTerminateThread of thread 0x0 from an "
+          "interrupt handler answers 0x80020197" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0, 0x800201a2u, NULL },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 1, 0x80020197u,
+          "PPSSPP-derived, not PSP-measured: sceKernelTerminateDeleteThread of thread 0x0 from "
+          "an interrupt handler answers 0x80020197" },
+    };
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        char msg[256];
+        log[0] = '\0';
+        s_cur = -1;                     /* as deliver_vblank leaves it */
+        s_servicing_interrupts = 1;
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t rc = b1_call(calls[i].nid, calls[i].zero ? 0u : dormant->uid, 0u, 0u, 0u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
+        s_servicing_interrupts = 0;
+        s_cur = self_idx;
+        snprintf(msg, sizeof msg, "interrupt-context answer %u is 0x%08x (got 0x%08x)", (unsigned)i,
+                 calls[i].want, rc);
+        expect(rc == calls[i].want, msg);
+        snprintf(msg, sizeof msg, "interrupt-context answer %u %s", (unsigned)i,
+                 calls[i].note ? "is the first of its call and is logged with its result"
+                               : "repeats its call and logs nothing more");
+        expect(capturing && (calls[i].note ? strstr(log, calls[i].note) != NULL
+                                           : strstr(log, "PPSSPP-derived") == NULL),
+               msg);
+    }
+    expect(sr_hle_test_unmodelled_stops() == stops_before && dormant->state == TH_DORMANT &&
+               !dormant->deleted && self->state == TH_RUNNING,
+           "the error answers stop nothing by name and leave both threads as they were");
+    g_sdk_version = saved_sdk;
+    s_cur = -1;
+}
+
+/* ---- The thread an interrupt handler interrupted cannot be terminated from it -------
+ * The handler runs on that thread's own host coroutine with s_cur at -1. Terminating or
+ * deleting it there would destroy the running stack (v0.0.3 did), so every SDK version of
+ * TerminateThread before 3.08 and of TerminateDeleteThread stops by name, and the thread keeps
+ * its coroutine, state and object. TerminateThread with SDK 3.08 or later answers
+ * ILLEGAL_CONTEXT first, as for any target.
+ * MUTANT: drop the coroutine test in sched_terminate_thread's interrupt guard -- the handler's
+ *   own coroutine is destroyed (the run faults or the thread reads dormant). */
+static SrCoro  *s_tiself_main;
+static uint32_t s_tiself_nid;
+static uint32_t s_tiself_rc;
+static uint32_t s_tiself_stops;
+static void tiself_body(void *arg) {
+    TCB *t = (TCB *)arg;
+    const int save_cur = s_cur;
+    s_cur = -1;                         /* as deliver_vblank does */
+    s_servicing_interrupts = 1;         /* as scheduler_service_pending does */
+    const uint32_t before = sr_hle_test_unmodelled_stops();
+    s_tiself_rc = b1_call(s_tiself_nid, t->uid, 0u, 0u, 0u);
+    s_tiself_stops = sr_hle_test_unmodelled_stops() - before;
+    s_servicing_interrupts = 0;
+    s_cur = save_cur;
+    sr_coro_switch(s_tiself_main);
+}
+static void test_terminate_interrupted_thread_from_its_handler(void) {
+    const uint32_t saved_sdk = g_sdk_version;
     static const struct { uint32_t nid; uint32_t sdk; int stops; const char *what; } cells[] = {
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, "TerminateThread, SDK 6.60" },
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03080000u, 0, "TerminateThread, SDK 3.08" },
         { NID_SCE_KERNEL_TERMINATE_THREAD, 0x03070000u, 1, "TerminateThread, SDK 3.07" },
-        { NID_SCE_KERNEL_TERMINATE_THREAD, 0u, 1, "TerminateThread, no SDK version" },
-        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, "TerminateDeleteThread" },
+        { NID_SCE_KERNEL_TERMINATE_THREAD, 0x06060010u, 0, "TerminateThread, SDK 6.60" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x03070000u, 1, "TerminateDeleteThread, SDK 3.07" },
+        { NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, 0x06060010u, 1, "TerminateDeleteThread, SDK 6.60" },
     };
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         char msg[192];
         TCB *self = wsv_begin();
-        TCB *target = fixture_thread(0x1e6u, TH_READY, 40);
-        target->started = 1;
+        self->state = TH_READY;
+        TCB *t = fixture_thread(0x1e7u, TH_RUNNING, 30);
+        t->started = 1;
         g_sdk_version = cells[i].sdk;
-        const uint32_t stops_before = sr_hle_test_unmodelled_stops();
-        s_servicing_interrupts = 1;
-        const uint32_t rc = b1_call(cells[i].nid, target->uid, 0u, 0u, 0u);
-        s_servicing_interrupts = 0;
-        const int stopped = sr_hle_test_unmodelled_stops() == stops_before + 1u;
-        snprintf(msg, sizeof msg, "%s from an interrupt handler %s", cells[i].what,
-                 cells[i].stops ? "stops by name" : "answers ILLEGAL_CONTEXT");
-        expect(cells[i].stops ? (stopped && rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED)
-                              : (!stopped && rc == 0x80020064u),
+        s_tiself_main = sr_coro_current();
+        s_tiself_nid = cells[i].nid;
+        s_tiself_rc = 0xffffffffu;
+        s_tiself_stops = 0xffffffffu;
+        t->coro = sr_coro_create(tiself_body, t, (size_t)1 << 20);
+        expect(t->coro != NULL, "interrupted-thread fixture coroutine created");
+        if (!t->coro) { g_sdk_version = saved_sdk; return; }
+        SrCoro *coro = t->coro;
+        s_cur = (int)(t - s_tcb);
+        sr_coro_switch(coro);
+        s_cur = -1;
+        snprintf(msg, sizeof msg, "%s of the interrupted thread from its handler %s (rc 0x%08x)",
+                 cells[i].what, cells[i].stops ? "stops by name" : "answers ILLEGAL_CONTEXT",
+                 s_tiself_rc);
+        expect(cells[i].stops ? (s_tiself_stops == 1u && s_tiself_rc == SCE_KERNEL_ERROR_NOT_IMPLEMENTED)
+                              : (s_tiself_stops == 0u && s_tiself_rc == 0x80020064u),
                msg);
-        snprintf(msg, sizeof msg, "%s from an interrupt handler leaves its target ready",
+        snprintf(msg, sizeof msg, "%s: the interrupted thread keeps its coroutine, state and object",
                  cells[i].what);
-        expect(target->state == TH_READY && !target->deleted, msg);
+        expect(t->coro == coro && t->state == TH_RUNNING && !t->deleted &&
+                   !t->resources_released,
+               msg);
+        sr_coro_destroy(coro);
+        t->coro = NULL;
+        (void)self;
+    }
+    g_sdk_version = saved_sdk;
+}
+
+/* ---- TerminateDeleteThread of a waiter from an interrupt leaves nothing behind -------
+ * The same call from a thread and from an interrupt handler: a thread blocked in WaitSema is
+ * stopped and deleted; its joiner wakes with THREAD_TERMINATED; the semaphore has no waiter
+ * left (a later signal raises its count instead of handing it to the deleted thread); the
+ * thread's coroutine is gone and its uid resolves to nothing. PPSSPP-derived, not
+ * PSP-measured, from an interrupt (PSP-recorded from a thread: PSPAutotests
+ * tests/threads/threads/terminate.expected "Waiting: 00000000", joiner 800201ac).
+ * MUTANT: skip sched_release_thread_resources / sched_wait_abandon_owner on the interrupt
+ *   path -- the semaphore keeps a deleted waiter. */
+static void test_terminate_delete_waiter_from_interrupt_leaves_nothing(void) {
+    for (int intr = 0; intr <= 1; intr++) {
+        const char *ctx = intr ? "from an interrupt handler" : "from a thread";
+        char msg[224];
+        TCB *self = wsv_begin();
+        const int self_idx = s_cur;
+        uint32_t sema = wsv_create(0, 1);
+        RvCall wc = { NID_CNW_WAIT_SEMA, { sema, 1u, 0u, 0u }, 0u, 0 };
+        TCB *w = rv_spawn(&wc, 0x1f1u, 40);
+        RvCall jc = { NID_CNW_WAIT_THREAD_END, { 0x1f1u, 0u, 0u, 0u }, 0u, 0 };
+        TCB *j = rv_spawn(&jc, 0x1f2u, 40);
+        snprintf(msg, sizeof msg, "%s: the waiter and its joiner blocked", ctx);
+        expect(!wc.returned && w->state == TH_WAIT_OBJ && !jc.returned && j->state == TH_WAIT_OBJ,
+               msg);
+        uint32_t rc;
+        if (intr) {
+            s_cur = -1;
+            s_servicing_interrupts = 1;
+            rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w->uid, 0u, 0u, 0u);
+            s_servicing_interrupts = 0;
+            s_cur = self_idx;
+        } else {
+            rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w->uid, 0u, 0u, 0u);
+        }
+        snprintf(msg, sizeof msg, "%s: TerminateDeleteThread of the waiter returns 0 and deletes it, "
+                 "with its coroutine", ctx);
+        expect(rc == 0u && w->deleted && w->coro == NULL && w->wait_obj == 0u && !wc.returned, msg);
+        snprintf(msg, sizeof msg, "%s: the deleted waiter's uid resolves to nothing", ctx);
+        expect(b1_call(NID_WCR_RELEASE_WAIT, 0x1f1u, 0u, 0u, 0u) == 0x80020198u, msg);
+        snprintf(msg, sizeof msg, "%s: the semaphore keeps no waiter: a signal raises its count", ctx);
+        expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) == 0u && wsv_count(sema) == 1, msg);
+        snprintf(msg, sizeof msg, "%s: the joiner is ready", ctx);
+        expect(j->state == TH_READY, msg);
+        rv_resume(j);
+        snprintf(msg, sizeof msg, "%s: the joiner wakes with THREAD_TERMINATED (0x%08x)", ctx, jc.ret);
+        expect(jc.returned && jc.ret == 0x800201acu, msg);
+        rv_end(j);
+        wsv_delete(sema);
         (void)self;
         s_cur = -1;
     }
-    g_sdk_version = saved_sdk;
 }
 
 /* ---- A timed WaitSema[CB] that gets its count writes the time it had left ----------
@@ -41748,6 +42671,81 @@ static void test_ge_unset_callback_refuses_out_of_range_ids(void) {
     (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
 }
 
+/* With all 16 callback ids set, sceGeSetCallback answers 0x80000022 (SCE_ERROR_OUT_OF_MEMORY)
+ * and registers nothing (uofw f7b06231 src/kd/ge/ge.c sceGeSetCallback, UNMEASURED; #3605): the
+ * 16 registered callbacks keep their functions, and the next free id goes to the next
+ * registration. */
+uint32_t sr_hle_test_ge_callback_signal_func(uint32_t cbid);
+static void test_ge_set_callback_full_table_refuses(void) {
+    CpuState cpu;
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* The table outlives sr_hle_init (only LoadExec clears it), so start from 16 free ids. */
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+    const uint32_t cb_struct = 0x08920000u;
+    uint32_t ids[16];
+    for (uint32_t i = 0; i < 16u; i++) {
+        MEM_W32(cb_struct + 0u, 0x08810000u + i * 0x10u);
+        MEM_W32(cb_struct + 4u, i);
+        MEM_W32(cb_struct + 8u, 0u);
+        MEM_W32(cb_struct + 12u, 0u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = cb_struct;
+        ids[i] = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+        snprintf(msg, sizeof msg, "registration %u of 16 returns id %u, got 0x%08x", i, i, ids[i]);
+        expect(ids[i] == i, msg);
+    }
+
+    MEM_W32(cb_struct + 0u, 0x088F0000u);
+    MEM_W32(cb_struct + 4u, 0xA5A5A5A5u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    expect(capturing, "full GE callback table: capture the refusal's diagnostic");
+    const uint32_t rc = sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK);
+    char output[1024] = "";
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, output, sizeof(output));
+    /* Checked after the capture ends, so a failure's name reaches the log. */
+    snprintf(msg, sizeof msg,
+             "a 17th sceGeSetCallback is refused with 0x80000022 (uofw), got 0x%08x", rc);
+    expect(rc == 0x80000022u, msg);
+    /* The refusal is modelled, not PSP-measured, so it is said where the user sees it (#3605). */
+    if (capturing)
+        expect(strstr(output, "HLE: modelled, not PSP-measured: sceGeSetCallback with all 16 "
+                              "callback ids set answers 0x80000022") != NULL,
+               "the full-table refusal names itself as modelled on stderr");
+
+    unsigned kept = 0;
+    for (uint32_t i = 0; i < 16u; i++)
+        kept += sr_hle_test_ge_callback_signal_func(i) == 0x08810000u + i * 0x10u;
+    snprintf(msg, sizeof msg, "the refused registration leaves all 16 callbacks as set, %u kept", kept);
+    expect(kept == 16u, msg);
+
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 9u;
+    expect(sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK) == 0u, "sceGeUnsetCallback(9) frees id 9");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = cb_struct;
+    expect(sr_syscall(&cpu, NID_SCE_GE_SET_CALLBACK) == 9u,
+           "after one unset, the next sceGeSetCallback takes the freed id 9");
+    expect(sr_hle_test_ge_callback_signal_func(9u) == 0x088F0000u,
+           "the freed id holds the new registration's signal function");
+
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = i;
+        (void)sr_syscall(&cpu, NID_SCE_GE_UNSET_CALLBACK);
+    }
+}
+
 static void test_ge_guest_sentinel(void) {
     CpuState cpu;
     reset_fixture();
@@ -42485,8 +43483,8 @@ static void test_ge_list_stops_for_a_stronger_thread(void) {
            "a peek at a list stopped on the way to a stall address reads that stall");
 
     /* SIGNAL pairs with the END after it: no stop between them. The pair is a SIGNAL JUMP
-     * to the word after its END, a behaviour the GE models; a handler behaviour (0x01 to
-     * 0x03) is a named stop (test_ge_signal_jump_call_ret). */
+     * to the word after its END, a behaviour the GE models; HANDLER_PAUSE (0x03) is a named
+     * stop (test_ge_signal_jump_call_ret). */
     sr_hle_test_ge_lists_reset();
     s_gpp_mode = GPP_STOP_EVERY;
     s_gpp_stops = s_gpp_finishes = 0u;
@@ -42701,6 +43699,249 @@ static void test_savedata_thread_ended_inside_a_parked_save(void) {
     free(save_ms);
 }
 
+/* #2744: the saves claims record SR_SAVES_CLAIMS names. The production path: the savedata dialog
+ * (hle_utility.c: InitStart, Update, ShutdownStart) and sceIoOpen (hle_io.c -> hle_data.c) on a
+ * synthetic Memory Stick, with the record read back through the core reader the player uses.
+ * - A SAVE records its gameName; a new ms0: file outside PSP/SAVEDATA records its stick path;
+ *   reopening it, opening a file that was there before, and a file under PSP/SAVEDATA add
+ *   nothing, so the record stays byte-identical.
+ * - Unset, nothing is written and nothing is printed.
+ * - A damaged or newer record stays byte-identical, with one named note per run.
+ * - A record that cannot be written gives SAVES_CLAIMS_WRITE_FAILED and the guest the same
+ *   results as a run without the variable.
+ * No note holds a path or a save name.
+ *
+ * MUTANT: drop the sr_saves_claims_game_name call in h_SavedataUpdate -- the record has no game
+ *   name. MUTANT: drop the claims_new_file existence check -- reopening adds nothing still, but
+ *   the file that existed before is recorded. MUTANT: replace a damaged record -- its bytes
+ *   change. */
+#define CLAIMS_ROOT HLE_BUILD_ROOT "/hle_saves_claims"
+#define CLAIMS_PATH_ADDR 0x09037000u
+#define CLAIMS_DATA_ADDR 0x09037400u
+
+static uint32_t claims_test_call(const char *game, uint32_t mode);
+
+static uint32_t claims_test_save(const char *game) {
+    return claims_test_call(game, 3u);   /* SAVE */
+}
+
+/* One savedata dialog run of `mode` with this gameName and slot SLOT0; its result. */
+static uint32_t claims_test_call(const char *game, uint32_t mode) {
+    CpuState cpu;
+    static const char data[] = "CLAIMS-SAVE";
+    utility_param_block(UTILITY_SAVEDATA_PARAM_ADDR, 0x600u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x3cu, game, strlen(game) + 1u);
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x4cu, "SLOT0", sizeof("SLOT0"));
+    fd_guest_copy(UTILITY_SAVEDATA_PARAM_ADDR + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+    fd_guest_copy(CLAIMS_DATA_ADDR, data, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x30u, mode);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x74u, CLAIMS_DATA_ADDR);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x78u, sizeof(data) - 1u);
+    MEM_W32(UTILITY_SAVEDATA_PARAM_ADDR + 0x7cu, sizeof(data) - 1u);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, UTILITY_SAVEDATA_PARAM_ADDR) != 0u ||
+        !utility_poll_to_finished(&cpu, NID_SAVEDATA_DIALOG_UPDATE, NID_SAVEDATA_DIALOG_STATUS))
+        return 0xdeadbeefu;
+    const uint32_t result = MEM_R32(UTILITY_SAVEDATA_PARAM_ADDR + 0x1cu);
+    if (utility_call(&cpu, NID_SAVEDATA_DIALOG_SHUTDOWN, 0u) != 0u) return 0xdeadbeefu;
+    for (int frame = 0; frame < 4; frame++)
+        if (utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0u) return result;
+    return 0xdeadbeefu;
+}
+
+/* sceIoOpen(guest, flags) and, when it opened, sceIoClose: the open's result. */
+static uint32_t claims_test_open(const char *guest, uint32_t flags) {
+    CpuState cpu;
+    fd_set_path(&cpu, CLAIMS_PATH_ADDR, guest);
+    cpu.r[5] = flags;
+    const uint32_t fd = sr_hle_test_io_open(&cpu);
+    if (fd < 0x80000000u) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fd;
+        (void)sr_hle_test_io_close(&cpu);
+    }
+    return fd;
+}
+
+/* The whole host file into buf (NUL-terminated): its length, or -1 when it cannot be read. */
+static long claims_test_read(const char *path, char *buf, size_t capacity) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1u, capacity - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    return (long)n;
+}
+
+static void claims_test_write(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static size_t claims_test_count(const char *haystack, const char *needle) {
+    size_t n = 0u;
+    for (const char *at = haystack; (at = strstr(at, needle)) != NULL; at += strlen(needle)) n++;
+    return n;
+}
+
+/* Run one SAVE of `game` and one create of `guest` with stderr captured. */
+static void claims_test_captured(const char *game, const char *guest, uint32_t *save_result,
+                                 uint32_t *open_result, char *log, size_t log_size) {
+    FILE *capture = NULL;
+    int saved = -1;
+    log[0] = '\0';
+    const int captured = hle_data_stderr_capture_begin(&capture, &saved);
+    *save_result = claims_test_save(game);
+    *open_result = guest ? claims_test_open(guest, 0x602u) : 0u;
+    if (captured) (void)hle_data_stderr_capture_end(capture, saved, log, log_size);
+    fputs(log, stderr);
+    expect(captured, "the saves claims case captures stderr");
+}
+
+static void test_saves_claims_record(void) {
+    static const char ms_root[] = CLAIMS_ROOT "/ms";
+    static const char claims_dir[] = CLAIMS_ROOT "/saves/.nakagawa-claims";
+    static const char record[] = CLAIMS_ROOT "/saves/.nakagawa-claims/ULUS99999.json";
+    static const char blocker[] = CLAIMS_ROOT "/blocker";
+    static const char blocked[] = CLAIMS_ROOT "/blocker/ULUS99999.json";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    char host[600], before[4096], after[4096], log[4096];
+    uint32_t save_plain = 0u, open_plain = 0u, save_r = 0u, open_r = 0u;
+
+    nk_platform_remove_tree(CLAIMS_ROOT, NULL);
+    sr_hle_init();
+    nk_platform_mkdir_p(ms_root);
+    nk_platform_mkdir_p(CLAIMS_ROOT "/saves");
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON", ms_root);
+    nk_platform_mkdir_p(host);
+    snprintf(host, sizeof(host), "%s/PSP/COMMON/OLD.BIN", ms_root);
+    claims_test_write(host, "made before the game ran");
+    sr_hle_test_osk_slot_reset();
+
+    /* Unset: the game's calls succeed, and nothing is written or printed. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/UNSET.BIN", &save_plain, &open_plain, log,
+                         sizeof(log));
+    expect(save_plain == 0u && open_plain < 0x80000000u,
+           "without SR_SAVES_CLAIMS the SAVE and the create succeed");
+    expect(nk_platform_path_missing(claims_dir) && !strstr(log, "SAVES_CLAIMS"),
+           "without SR_SAVES_CLAIMS no claims record is made and nothing is printed about it");
+
+    /* Set: the SAVE's gameName and the new file are recorded. */
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/NKNEW.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    expect(save_r == save_plain && open_r < 0x80000000u,
+           "with SR_SAVES_CLAIMS the SAVE and the create return what they return without it");
+    NkMemstickClaims claims;
+    char err[256];
+    NkMemstickClaimsResult read = nk_memstick_claims_read_file(record, &claims, err, sizeof(err));
+    if (read != NK_MEMSTICK_CLAIMS_OK) printf("  claims record: %s\n", err);
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+               strcmp(claims.game_names[0], "NKCLAIMA") == 0,
+           "a SAVE with SR_SAVES_CLAIMS set records its gameName");
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.path_count == 1u &&
+               strcmp(claims.paths[0], "PSP/COMMON/NKNEW.BIN") == 0,
+           "a new ms0: file outside PSP/SAVEDATA records its stick path");
+    nk_memstick_claims_free(&claims);
+    expect(!strstr(log, "SAVES_CLAIMS"), "a record that is written prints nothing");
+
+    /* Reopening that file, opening one that was there before, a file under PSP/SAVEDATA and
+     * the same gameName again add nothing: the record is not rewritten. */
+    long before_length = claims_test_read(record, before, sizeof(before));
+    snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
+    expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
+               claims_test_save("NKCLAIMA") == save_plain,
+           "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
+    long after_length = claims_test_read(record, after, sizeof(after));
+    expect(before_length > 0 && before_length == after_length && memcmp(before, after,
+                                                                        (size_t)after_length) == 0,
+           "reopening an existing file adds nothing: the claims record is byte-identical");
+
+    /* A game that only reads a save never claims it (#3375 review finding 11): LOAD of another
+     * game's save (NKCLAIMA's, just written) under its gameName, and LOAD and SIZES under a
+     * gameName of its own, leave the record byte-identical. Only a mode that writes, and a write
+     * that succeeded, names a game. MUTANT: record every mode's gameName, or record before the
+     * write's result is known -- the record gains NKREADER or a failed write's name. */
+    /* A save another game wrote while nothing recorded it: its gameName is not in the record,
+     * so a LOAD that succeeds and named it would add it. */
+    hle_test_setenv("SR_SAVES_CLAIMS", NULL);
+    sr_hle_test_saves_claims_reset();
+    uint32_t other_save = claims_test_save("NKOTHERG");
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
+    sr_hle_test_saves_claims_reset();
+    uint32_t read_unrecorded = claims_test_call("NKOTHERG", 2u);      /* LOAD */
+    uint32_t read_other = claims_test_call("NKCLAIMA", 2u);           /* LOAD */
+    (void)claims_test_call("NKREADER", 2u);                           /* LOAD, no such save */
+    (void)claims_test_call("NKREADER", 8u);                           /* SIZES */
+    long read_length = claims_test_read(record, after, sizeof(after));
+    expect(other_save == save_plain && read_unrecorded == 0u && read_other == 0u,
+           "LOADs of saves other gameNames wrote succeed");
+    expect(read_length > 0 && read_length == before_length &&
+               memcmp(before, after, (size_t)read_length) == 0 && !strstr(after, "NKREADER") &&
+               !strstr(after, "NKOTHERG"),
+           "a game that only reads saves is not recorded as their owner");
+
+    /* A damaged record stays exactly as it was, with one named note. */
+    static const char damaged_text[] = "{\"schema_version\": 1, \"disc_id\": ";
+    claims_test_write(record, damaged_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", "ms0:/PSP/COMMON/DAMAGED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    uint32_t again = claims_test_save("NKCLAIMC");
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && open_r < 0x80000000u && again == save_plain,
+           "with a damaged claims record the guest's calls return what they return without it");
+    expect(after_length == (long)(sizeof(damaged_text) - 1u) && strcmp(after, damaged_text) == 0,
+           "a damaged claims record is left byte-identical");
+    expect(claims_test_count(log, "SAVES_CLAIMS_DAMAGED") == 1u,
+           "a damaged claims record is named once: SAVES_CLAIMS_DAMAGED");
+    expect(!strstr(log, "NKCLAIMB") && !strstr(log, CLAIMS_ROOT) && !strstr(log, "ULUS99999") &&
+               !strstr(log, "DAMAGED.BIN"),
+           "the claims note names no path and no save");
+
+    /* A newer record, the same. */
+    static const char newer_text[] = "{\"schema_version\": 2}\n";
+    claims_test_write(record, newer_text);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMB", NULL, &save_r, &open_r, log, sizeof(log));
+    after_length = claims_test_read(record, after, sizeof(after));
+    expect(save_r == save_plain && after_length == (long)(sizeof(newer_text) - 1u) &&
+               strcmp(after, newer_text) == 0 &&
+               claims_test_count(log, "SAVES_CLAIMS_NEWER") == 1u,
+           "a newer claims record is left byte-identical and named SAVES_CLAIMS_NEWER");
+
+    /* A record that cannot be written: the folder that would hold it is a file. */
+    claims_test_write(blocker, "not a folder");
+    hle_test_setenv("SR_SAVES_CLAIMS", blocked);
+    sr_hle_test_saves_claims_reset();
+    claims_test_captured("NKCLAIMA", "ms0:/PSP/COMMON/BLOCKED.BIN", &save_r, &open_r, log,
+                         sizeof(log));
+    again = claims_test_open("ms0:/PSP/COMMON/BLOCKED2.BIN", 0x602u);
+    expect(save_r == save_plain && open_r < 0x80000000u && again < 0x80000000u,
+           "an unwritable claims record gives the guest the same results as no SR_SAVES_CLAIMS");
+    expect(claims_test_count(log, "SAVES_CLAIMS_WRITE_FAILED: ") == 1u && strstr(log, "(error "),
+           "an unwritable claims record is named once: SAVES_CLAIMS_WRITE_FAILED with its error "
+           "number");
+    expect(!strstr(log, CLAIMS_ROOT) && !strstr(log, "NKCLAIMA") && !strstr(log, "BLOCKED"),
+           "the write-failure note names no path and no save");
+
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    hle_test_setenv("SR_MEMSTICK", saved_ms);
+    sr_hle_test_saves_claims_reset();
+    sr_hle_test_osk_slot_reset();
+    free(saved_claims);
+    free(saved_ms);
+}
+
 /* #3389: a LISTSAVE the person chose runs inside sceUtilitySavedataUpdate and parks at its first
  * preemption point, like any SAVE (#1296). A stronger thread that runs meanwhile and calls
  * Update must find a dialog whose work is in flight: it stays RUNNING until the SAVE ends, and
@@ -42792,9 +44033,14 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
     nk_platform_mkdir_p(ms_root);
     hle_test_setenv("SR_MEMSTICK", ms_root);
     hle_test_setenv("SR_SAVEDATA_LIST_SELECT", NULL);
+    /* #2744: the LISTSAVE the person chose is a write, so the saves claims record names it. */
+    static const char record[] = HLE_BUILD_ROOT "/hle_sd_list_preempt/claims.json";
+    char *saved_claims = hle_test_env_save("SR_SAVES_CLAIMS");
+    hle_test_setenv("SR_SAVES_CLAIMS", record);
 
     reset_fixture();
     sr_hle_init();
+    sr_hle_test_saves_claims_reset();
     sr_hle_test_osk_slot_reset();
     sr_test_guest_fn_reset();
     sr_test_register_guest_fn(LPP_MAIN_ENTRY, lpp_main_fn);
@@ -42828,9 +44074,21 @@ static void test_savedata_list_choice_parked_save_and_a_second_thread(void) {
         if (f) fclose(f);
         expect(n == 9u && !strcmp(content, "LIST-SAVE"), "and the chosen row holds the save");
     }
+    {
+        NkMemstickClaims claims;
+        char err[256];
+        const NkMemstickClaimsResult read = nk_memstick_claims_read_file(record, &claims, err, sizeof(err));
+        if (read != NK_MEMSTICK_CLAIMS_OK) printf("  claims record: %s\n", err);
+        expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+                   strcmp(claims.game_names[0], "NAKAGAWA3389") == 0,
+               "the saves claims record names the gameName of the LISTSAVE chosen on the list (#2744)");
+    }
 
     s_test_dialog_host = 0;
     atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
+    sr_hle_test_saves_claims_reset();
+    free(saved_claims);
     sr_hle_test_osk_slot_reset();
     sr_test_guest_fn_reset();
     nk_platform_remove_tree(ms_root, NULL);
@@ -43466,14 +44724,12 @@ static void test_ge_signal_jump_call_ret(void) {
     expect(sr_hle_test_unmodelled_stops() == stops + 1u,
            "a SIGNAL RET with an empty stack stops the run by name");
 
-    /* The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02) call the list's
-     * signal callback, which is not modelled, so a list with one stops the run by name at the
-     * SIGNAL, the list unfinished; before, it ran on after a once-only note and the callback a
-     * title waits on never ran. HANDLER_PAUSE (0x03) pauses the list until sceGeContinue and
-     * the undefined 0x00 and 0x04 left the GE busy (PSP-GE-SIGNAL-001, CAPTURED): each stops
-     * with or without a handler. With no handler (a callback id of -1, or one registered with
-     * a NULL signal function), 0x01 and 0x02 run on after the END to the list's own END, as
-     * the capture's b01-nocb and b02-nocb completed without a sceGeContinue. */
+    /* HANDLER_PAUSE (0x03) pauses the list until sceGeContinue and the undefined 0x00 and 0x04
+     * left the GE busy (PSP-GE-SIGNAL-001, CAPTURED): each stops with or without a handler.
+     * With no handler (a callback id of -1, or one registered with a NULL signal function),
+     * 0x01 and 0x02 run on after the END to the list's own END, as the capture's b01-nocb and
+     * b02-nocb completed without a sceGeContinue. 0x01 and 0x02 with a signal callback call it:
+     * test_ge_signal_handler_dispatch. */
     const uint32_t hl = 0x08927800u, cb_with = 0x08927a00u, cb_none = 0x08927a10u;
     MEM_W32(cb_with, 0x08a00000u);              /* signal_func: never called, the run stops */
     MEM_W32(cb_with + 4u, 0u);
@@ -43485,7 +44741,7 @@ static void test_ge_signal_jump_call_ret(void) {
     expect(id_with < 16u && id_none < 16u && id_with != id_none,
            "a callback with a signal function and an all-NULL one register");
     static const struct { unsigned behaviour; int handler; } cells[] = {
-        {0x01u, 1}, {0x02u, 1}, {0x03u, 1}, {0x03u, 0}, {0x00u, 0}, {0x04u, 0},
+        {0x03u, 1}, {0x03u, 0}, {0x00u, 0}, {0x04u, 0},
     };
     int handler_stops_ok = 1;
     for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
@@ -43510,8 +44766,8 @@ static void test_ge_signal_jump_call_ret(void) {
         }
     }
     expect(handler_stops_ok,
-           "a SIGNAL 0x01 or 0x02 whose list has a signal callback, a 0x03 and an undefined 0x00 "
-           "or 0x04 stop the run by name at the SIGNAL, and the list does not run on");
+           "a SIGNAL 0x03, with or without a signal callback, and an undefined 0x00 or 0x04 stop "
+           "the run by name at the SIGNAL, and the list does not run on");
 
     static const unsigned no_handler[] = {0x01u, 0x02u};
     int no_handler_runs_on = 1;
@@ -43543,6 +44799,276 @@ static void test_ge_signal_jump_call_ret(void) {
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, id_none, 0u, 0u, 0u);
     sr_hle_test_set_compiled_sdk_version(0u);
     sr_hle_test_ge_lists_reset();
+}
+
+/* SIGNAL HANDLER_SUSPEND (0x01) and HANDLER_CONTINUE (0x02) on a list whose callback has a signal
+ * function call it, as signal_func(id, signal_arg, a2), and the list goes on to its FINISH, whose
+ * callback runs after the handler. #2706 made both a named stop, so every libgu program that called
+ * sceGuSignal stopped (libpspgu enqueues every list with a signal callback); v0.0.3 ran the list on
+ * without calling the handler. What the evidence supports:
+ *   - id is the SIGNAL's 16-bit argument (PSP-GE-TIMING-001 c4, MEASURED; PSP-GE-SIGNAL-001 b01/b02);
+ *   - arg is the registered signal_arg, and a2 the address of the word after the END that follows
+ *     the SIGNAL under a compiled SDK version of 0x06060110 or none set (b01/b02, CAPTURED, from a
+ *     PSPSDK probe that sets none and read 0x06060110; the address is an inference); under a version
+ *     set to 0x02000010 or lower, a2 is 0 (uofw f7b06231, reference only, UNMEASURED);
+ *   - 0x01 holds the list at the SIGNAL while the handler runs (b01: marker A only), 0x02 lets it
+ *     run on (b02: marker B already there), and the finish callback runs after the handler
+ *     (b01, b02-block).
+ * What stays a named stop: a list call of sceGe from inside the handler (so no handler nests), a
+ * dispatch with the interrupts suspended or inside a finish callback, and a HANDLER_SUSPEND under a
+ * compiled SDK version set to 0x02000010 or lower (uofw: the list state the driver sets after the
+ * handler, which this runtime does not model). */
+#define GSH_SIG_FN   0x08949000u
+#define GSH_FIN_FN   0x08949010u
+#define GSH_CB       0x08949100u
+#define GSH_CB_NULL  0x08949120u
+#define GSH_LIST     0x08948000u
+#define GSH_LIST2    0x08948400u
+#define GSH_SIG_ARG  0x00005161u
+#define GSH_FIN_ARG  0x0000f161u
+enum { GSH_MAX_CALLS = 32 };
+static unsigned s_gsh_sig_calls, s_gsh_fin_calls, s_gsh_seq;
+static uint32_t s_gsh_id[GSH_MAX_CALLS], s_gsh_arg, s_gsh_a2, s_gsh_mark_in, s_gsh_mark_out;
+static unsigned s_gsh_last_sig_seq, s_gsh_fin_seq;
+static uint32_t s_gsh_fin_id;
+static int s_gsh_mode;              /* 0: record only; >0: the handler also calls a list API */
+static int s_gsh_fin_enqueue;       /* the finish callback enqueues GSH_LIST2 */
+static uint32_t s_gsh_cbid;
+
+static void gsh_sig_fn(CpuState *cpu) {
+    const uint32_t id = cpu->r[4], arg = cpu->r[5], a2 = cpu->r[6];
+    if (s_gsh_sig_calls < GSH_MAX_CALLS) s_gsh_id[s_gsh_sig_calls] = id;
+    if (s_gsh_sig_calls == 0u) {
+        s_gsh_arg = arg;
+        s_gsh_a2 = a2;
+        s_gsh_mark_in = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+    }
+    s_gsh_sig_calls++;
+    s_gsh_last_sig_seq = ++s_gsh_seq;
+    switch (s_gsh_mode) {
+    case 1: (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u); break;
+    case 2: (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE_HEAD, GSH_LIST2, 0u, s_gsh_cbid, 0u); break;
+    case 3: (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, 0x35000000u, 0u, 0u, 0u); break;
+    case 4: (void)gsw_call(NID_SCE_GE_LIST_SYNC, 0x35000000u, 1u, 0u, 0u); break;
+    case 5: (void)gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u); break;
+    case 6: (void)gsw_call(NID_SCE_GE_BREAK, 0u, 0u, 0u, 0u); break;
+    case 7: (void)gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u); break;
+    case 8: (void)gsw_call(NID_SCE_GE_LIST_DEQUEUE, 0x35000000u, 0u, 0u, 0u); break;
+    case 9: (void)gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB_NULL, 0u, 0u, 0u); break;
+    case 10: (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 15u, 0u, 0u, 0u); break;
+    default: break;
+    }
+    s_gsh_mark_out = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void gsh_fin_fn(CpuState *cpu) {
+    s_gsh_fin_calls++;
+    s_gsh_fin_id = cpu->r[4];
+    s_gsh_fin_seq = ++s_gsh_seq;
+    if (s_gsh_fin_enqueue) {
+        s_gsh_fin_enqueue = 0;
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u);
+    }
+    cpu->r[2] = 0u;
+}
+
+/* FOG1 0xaa (marker A), SIGNAL behaviour|0x1234, END, FOG1 0xbb (marker B), FINISH 0x5678, END. */
+static void gsh_write_list(uint32_t list, unsigned behaviour) {
+    MEM_W32(list, 0xcd0000aau);
+    MEM_W32(list + 4u, 0x0e000000u | (behaviour << 16) | 0x1234u);
+    MEM_W32(list + 8u, 0x0c000000u);
+    MEM_W32(list + 12u, 0xcd0000bbu);
+    MEM_W32(list + 16u, 0x0f005678u);
+    MEM_W32(list + 20u, 0x0c000000u);
+}
+
+static void gsh_reset_counts(void) {
+    sr_hle_test_ge_lists_reset();
+    s_gsh_sig_calls = s_gsh_fin_calls = s_gsh_seq = 0u;
+    s_gsh_last_sig_seq = s_gsh_fin_seq = 0u;
+    s_gsh_arg = s_gsh_a2 = s_gsh_mark_in = s_gsh_mark_out = s_gsh_fin_id = 0xdeadbeefu;
+    memset(s_gsh_id, 0xff, sizeof s_gsh_id);
+    s_gsh_mode = 0;
+    s_gsh_fin_enqueue = 0;
+    MEM_W32(0x08948800u, 0xcd000000u);          /* FOG1 0 */
+    MEM_W32(0x08948804u, 0x0c000000u);
+    (void)ge_run_list(0x08948800u, 0);
+}
+
+static void test_ge_signal_handler_dispatch(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GSH_SIG_FN, gsh_sig_fn);
+    sr_test_register_guest_fn(GSH_FIN_FN, gsh_fin_fn);
+    MEM_W32(GSH_CB, GSH_SIG_FN);
+    MEM_W32(GSH_CB + 4u, GSH_SIG_ARG);
+    MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
+    MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
+    for (uint32_t w = 0; w < 16u; w += 4u) MEM_W32(GSH_CB_NULL + w, 0u);
+    s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+    expect(s_gsh_cbid < 16u, "GE signal dispatch: the signal and finish callbacks register");
+    char msg[256];
+
+    /* The measured and captured cells, under the capture's compiled SDK version and under none. */
+    static const uint32_t sdks[] = {0x06060110u, 0u};
+    for (size_t v = 0; v < sizeof sdks / sizeof sdks[0]; v++) {
+        sr_hle_test_set_compiled_sdk_version(sdks[v]);
+        for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+            gsh_reset_counts();
+            gsh_write_list(GSH_LIST, behaviour);
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+            const uint32_t a2 = GSH_LIST + 12u;
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the signal handler runs once "
+                     "as (0x1234, signal_arg, 0x%08x)", behaviour, sdks[v], a2);
+            expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                       s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == a2, msg);
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: %s", behaviour, sdks[v],
+                     behaviour == 1u ? "the list waits at the SIGNAL while the handler runs (marker A only)"
+                                     : "the list has run on past the END when the handler runs (marker B)");
+            expect(s_gsh_mark_in == (behaviour == 1u ? 0xaau : 0xbbu) &&
+                       s_gsh_mark_out == s_gsh_mark_in, msg);
+            snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the list finishes, the marker "
+                     "after the SIGNAL is written and the finish callback runs once, after the handler",
+                     behaviour, sdks[v]);
+            expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                       gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xbbu &&
+                       s_gsh_fin_calls == 1u && s_gsh_fin_id == 0x5678u &&
+                       s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
+        }
+    }
+
+    /* The libgu shape, with no compiled SDK version set (every PSPSDK program) and with the
+     * capture's: sceGuStart enqueues the list held at its start, sceGuSignal writes SIGNAL and END
+     * and moves the stall address to the word after the END, a later command moves it on, and
+     * sceGuFinish moves it to the list's END. The list stalls right after the handler; it must
+     * run on from there each time, not stop. */
+    for (int capture_sdk = 0; capture_sdk < 2; capture_sdk++) {
+        sr_hle_test_set_compiled_sdk_version(capture_sdk ? 0x06060110u : 0u);
+        for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+            gsh_reset_counts();
+            gsh_write_list(GSH_LIST, behaviour);
+            const uint32_t stops = sr_hle_test_unmodelled_stops();
+            const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
+            const unsigned held = s_gsh_sig_calls;
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 12u, 0u, 0u);
+            const unsigned at_signal = s_gsh_sig_calls;
+            const uint32_t stalled_after_signal = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 16u, 0u, 0u);
+            const uint32_t marker_b = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
+            (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
+            snprintf(msg, sizeof msg, "libgu shape, SIGNAL 0x%02x, compiled SDK %s: the handler runs once "
+                     "as (0x1234, signal_arg, after-END address) when the stall passes the SIGNAL, the list "
+                     "stalls there and runs on through two more stall updates to its finish callback",
+                     behaviour, capture_sdk ? "0x06060110" : "none set");
+            expect(held == 0u && at_signal == 1u && stalled_after_signal == 3u && marker_b == 0xbbu &&
+                       sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
+                       s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == GSH_LIST + 12u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u &&
+                       s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
+        }
+    }
+
+    /* A compiled SDK version set to 0x02000010 or lower: CONTINUE calls the handler with a NULL
+     * third argument (uofw f7b06231, reference only, UNMEASURED); SUSPEND stops the run by name
+     * before its handler, as the list state the driver sets after it is not modelled. */
+    sr_hle_test_set_compiled_sdk_version(0x02000010u);
+    for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, behaviour);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        if (behaviour == 1u) {
+            expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 0u &&
+                       gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) != 0u,
+                   "a HANDLER_SUSPEND under compiled SDK 0x02000010 stops the run by name before its "
+                   "handler, the list unfinished");
+        } else {
+            expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u && s_gsh_a2 == 0u &&
+                       s_gsh_id[0] == 0x1234u && gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                       s_gsh_fin_calls == 1u,
+                   "a HANDLER_CONTINUE under compiled SDK 0x02000010 calls its handler once with a NULL "
+                   "third argument, and the list finishes");
+        }
+    }
+
+    /* Twenty CONTINUE SIGNALs in one list: more than the eight calls one run queues. The run
+     * stops to make them whenever the queue fills, so every handler runs once, in list order,
+     * and nothing is dropped or overrun. */
+    sr_hle_test_set_compiled_sdk_version(0x06060110u);
+    gsh_reset_counts();
+    for (uint32_t i = 0; i < 20u; i++) {
+        MEM_W32(GSH_LIST + i * 12u, 0xcd000000u | i);
+        MEM_W32(GSH_LIST + i * 12u + 4u, 0x0e020000u | i);
+        MEM_W32(GSH_LIST + i * 12u + 8u, 0x0c000000u);
+    }
+    MEM_W32(GSH_LIST + 240u, 0x0f000001u);
+    MEM_W32(GSH_LIST + 244u, 0x0c000000u);
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        int in_order = 1;
+        for (uint32_t i = 0; i < 20u; i++) if (s_gsh_id[i] != i) in_order = 0;
+        expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 20u && in_order &&
+                   gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
+                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 19u &&
+                   s_gsh_fin_calls == 1u && s_gsh_fin_seq > s_gsh_last_sig_seq,
+               "twenty CONTINUE SIGNALs call twenty handlers in list order, past the 8-call queue, "
+               "and the finish callback runs after the last");
+    }
+
+    /* A list call of sceGe from inside the handler stops the run by name, each one; a list it
+     * would enqueue (GSH_LIST2, itself with a SIGNAL) never runs, so no handler nests. sceGeGetCmd
+     * stays allowed (the handler reads its markers with it). */
+    static const char *const apis[] = {
+        "", "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListUpdateStallAddr", "sceGeListSync",
+        "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeListDeQueue", "sceGeSetCallback",
+        "sceGeUnsetCallback",
+    };
+    for (int mode = 1; mode <= 10; mode++) {
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, 2u);
+        gsh_write_list(GSH_LIST2, 2u);
+        s_gsh_mode = mode;
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        snprintf(msg, sizeof msg, "%s from inside a GE signal handler stops the run by name, and the "
+                 "handler is not entered again", apis[mode]);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 1u, msg);
+    }
+
+    /* A dispatch with the CPU's interrupts suspended, and one inside a finish callback, stop by
+     * name: the handler is not called. */
+    gsh_reset_counts();
+    gsh_write_list(GSH_LIST, 1u);
+    {
+        const uint32_t flags = gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        const uint32_t after = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, flags, 0u, 0u, 0u);
+        expect(after == stops + 1u && s_gsh_sig_calls == 0u,
+               "a SIGNAL handler dispatch with the CPU's interrupts suspended stops the run by name");
+    }
+    gsh_reset_counts();
+    MEM_W32(GSH_LIST, 0x0f000000u);             /* FINISH, END: the finish callback enqueues LIST2 */
+    MEM_W32(GSH_LIST + 4u, 0x0c000000u);
+    gsh_write_list(GSH_LIST2, 2u);
+    s_gsh_fin_enqueue = 1;
+    {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u && s_gsh_sig_calls == 0u &&
+                   s_gsh_fin_calls >= 1u,
+               "a SIGNAL handler dispatch inside a GE finish callback stops the run by name");
+    }
+
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
+    sr_hle_test_set_compiled_sdk_version(0u);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
 }
 
 /* The list's own CALL and RET, and a run that does not reach its END. A CALL past the call
@@ -45659,6 +47185,80 @@ static void test_dcache_maintenance_notifies_renderer(void) {
     ge_set_gpu_hooks(NULL);
 }
 
+/* An inline data-cache `cache` instruction (#3754). Codegen translates ops 0x19, 0x1A and 0x1B
+ * into sr_dcache_line_notify_gpu(rs + imm) and op 0x14 into sr_dcache_all_notify_gpu()
+ * (tools/test_lowering_plan.py pins the emission); before, every op translated to nothing, so a
+ * title that wrote a RAM texture back with its own loop of these instructions left the renderer
+ * a decode its content hash could not see was stale. Each call must give the notice the kernel
+ * call built from that op gives (test_dcache_maintenance_notifies_renderer above), for what the
+ * instruction covers: the 64-byte line holding the address, or every span the whole-cache call
+ * names (main RAM, and below the VRAM window a zero-based image's RAM, #3726). The renderer's
+ * half, that the line's notice re-decodes such a texture, is the gpu-coherence-selftest case
+ * texture-ram-dcache-line. */
+static void test_inline_dcache_op_notifies_renderer(void) {
+    static const struct { uint32_t addr, line; const char *what; } lines[] = {
+        { 0x08abc07cu, 0x08abc040u, "an address inside a line reports that line" },
+        { 0x08abc040u, 0x08abc040u, "a line's first byte reports that line" },
+        { 0x48abc004u, 0x48abc000u, "an uncached RAM alias reports the line through that alias" },
+        { 0x88abc0ffu, 0x88abc0c0u, "a kernel-segment RAM alias reports the line through that alias" },
+        { SR_GUEST_RAM_END - 1u, SR_GUEST_RAM_END - SR_DCACHE_LINE_BYTES,
+          "the last byte of RAM reports the last line" },
+#ifndef SR_LITE_COMPACT_MEMORY
+        { 0x00400010u, 0x00400000u, "a zero-based image's RAM below the VRAM window reports its line" },
+#endif
+    };
+    static const struct { uint32_t addr; const char *what; } quiet[] = {
+        { 0x04100010u, "a VRAM line, whose stores already reported themselves" },
+        { 0x4400003fu, "an uncached VRAM line" },
+        { 0x0000003fu, "the null line" },
+        { SR_GUEST_RAM_END, "the first line past the arena" },
+        { 0xfffffff0u, "a line whose span would wrap the address space" },
+#ifdef SR_LITE_COMPACT_MEMORY
+        /* The compact arena maps only main RAM, VRAM and the scratchpad, so the low line the
+         * flat arena reports above is no guest RAM here, as for the whole-cache notice. */
+        { 0x00400010u, "a line below the VRAM window, which the compact arena does not map" },
+#endif
+    };
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        gpu_dirty_reset();
+        sr_dcache_line_notify_gpu(lines[i].addr);
+        snprintf(msg, sizeof(msg), "inline dcache line op at 0x%08x: %s (0x%08x, %u bytes)",
+                 (unsigned)lines[i].addr, lines[i].what, (unsigned)lines[i].line,
+                 (unsigned)SR_DCACHE_LINE_BYTES);
+        expect(s_gpu_dirty_calls == 1u && s_gpu_dirty_addr == lines[i].line &&
+                   s_gpu_dirty_bytes == SR_DCACHE_LINE_BYTES, msg);
+    }
+    for (size_t i = 0; i < sizeof(quiet) / sizeof(quiet[0]); i++) {
+        gpu_dirty_reset();
+        sr_dcache_line_notify_gpu(quiet[i].addr);
+        snprintf(msg, sizeof(msg), "inline dcache line op at 0x%08x reports nothing: %s",
+                 (unsigned)quiet[i].addr, quiet[i].what);
+        expect(s_gpu_dirty_calls == 0u, msg);
+    }
+    /* Op 0x14 gives exactly the spans sceKernelDcacheWritebackInvalidateAll, built from it, gives. */
+    uint32_t kernel_addr[SELFTEST_GPU_DIRTY_SPANS], kernel_bytes[SELFTEST_GPU_DIRTY_SPANS];
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    gpu_dirty_reset();
+    (void)sr_syscall(&cpu, 0xb435dec5u);   /* sceKernelDcacheWritebackInvalidateAll */
+    const unsigned long kernel_calls = s_gpu_dirty_calls;
+    memcpy(kernel_addr, s_gpu_dirty_span_addr, sizeof(kernel_addr));
+    memcpy(kernel_bytes, s_gpu_dirty_span_bytes, sizeof(kernel_bytes));
+    gpu_dirty_reset();
+    sr_dcache_all_notify_gpu();
+    expect(kernel_calls >= 1u && kernel_calls <= SELFTEST_GPU_DIRTY_SPANS && s_gpu_dirty_calls == kernel_calls &&
+               memcmp(kernel_addr, s_gpu_dirty_span_addr, sizeof(kernel_addr)) == 0 &&
+               memcmp(kernel_bytes, s_gpu_dirty_span_bytes, sizeof(kernel_bytes)) == 0,
+           "inline dcache index op 0x14 names the spans sceKernelDcacheWritebackInvalidateAll names");
+    expect(gpu_dirty_covers(SR_RAM_BASE, (uint64_t)SR_RAM_BASE + SR_GUEST_RAM_SIZE) &&
+               !gpu_dirty_touches(SR_VRAM_CPU_BASE, SR_RAM_BASE),
+           "inline dcache index op 0x14 reports all of main RAM and nothing from VRAM up to it");
+    ge_set_gpu_hooks(NULL);
+}
+
 /* sceKernelDcacheWritebackAll (0x79d1c3fa): the cache-wball cell of PSP-CACHE-001 (#2807). The
  * record (docs/HARDWARE_ORACLE.md, case cache-alias: a PSP-3000 on system software 6.61 with
  * ARK-5.1.0, PSPLink 3.2.1; the 2026-10-10 campaign launch of f6ccfb33 and the acceptance-eligible
@@ -46094,7 +47694,8 @@ static const GeGpuHooks s_mirror_xfer_hooks = {
  * scalar store to its guest address lands, which for those 0x100 bytes is physical offset
  * o ^ 0x2040 (PSP-VRAM-MIRROR-001, the CPU view), and the start of VRAM, where a wrap would put
  * them, keeps its bytes. A rectangle read through the 0x04200000 and 0x04600000 views copies
- * what scalar loads there read. The GE's own view of these addresses is not measured (#3578). */
+ * what scalar loads there read. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's transfers doing both
+ * on a PSP-3000, 32-bit, RAM to VRAM and VRAM to RAM. */
 static void test_ge_block_transfer_vram_mirror(void) {
     const uint32_t src = 0x08300000u, dst = 0x041fdf00u, w = 128u, h = 17u, pitch = 512u;
     reset_fixture();
@@ -46334,20 +47935,31 @@ static void test_inline_stores_match_full_bodies(void) {
     }
     expect(stores_ok, "inline stores land where the full loads read through every view");
     int gating_ok = sr_store_plain();
-    g_sr_store_context_pc = 0x08801000u;
+    sr_set_store_context_pc(0x08801000u);
     gating_ok &= !sr_store_plain();
-    g_sr_store_context_pc = 0u;
-    g_sr_last_writer_enabled = 1;
+    sr_set_store_context_pc(0u);
+    sr_set_last_writer_enabled(1);
     gating_ok &= !sr_store_plain();
-    g_sr_last_writer_enabled = 0;
-    g_sr_mem_watch_count = 1;
+    sr_set_last_writer_enabled(0);
+    sr_set_mem_watch_count(1);
     gating_ok &= !sr_store_plain();
-    g_sr_mem_watch_count = 0;
-    g_sr_heap_watch = 1;
+    sr_set_mem_watch_count(0);
+    sr_set_heap_watch(1);
     gating_ok &= !sr_store_plain();
-    g_sr_heap_watch = 0;
+    sr_set_heap_watch(0);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    gating_ok &= !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
     gating_ok &= sr_store_plain();
     expect(gating_ok, "each armed store instrument sends stores to the full body");
+    /* One instrument disarming leaves the others armed (#3978): each owns only its bit. */
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 1);
+    sr_store_armed_note(SR_STORE_ARMED_SR_WATCH, 0);
+    int shared_ok = !sr_store_plain();
+    sr_store_armed_note(SR_STORE_ARMED_MEM_WATCH, 0);
+    shared_ok &= sr_store_plain();
+    expect(shared_ok, "a store instrument that disarms leaves another one armed");
 }
 
 static void test_bulk_guest_span_atomicity(void) {
@@ -47262,6 +48874,118 @@ static void test_display_static_scanout(void) {
     s_test_gui_on = 0;
 }
 
+/* An interrupt handler can change a single-buffered image and restore it at
+ * the next owed VBLANK. Both guest handler executions and both host pictures
+ * must survive even when the scheduler services the edges back to back. */
+static unsigned s_test_scanout_handler_calls;
+
+static void test_scanout_changing_handler(CpuState *cpu) {
+    const uint32_t pixel = ++s_test_scanout_handler_calls == 1 ? 0xffabcdefu : 0xff123456u;
+    MEM_W32(cpu->r[5], pixel);
+    cpu->r[2] = 0u;
+}
+
+extern unsigned sr_test_scanout_comparisons;
+
+static void test_display_static_scanout_clean_batch(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_interrupts_enabled = 1;
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: accept the original frame");
+    sr_test_scanout_comparisons = 0u;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 4u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_vbl_count == delivered + 4u && s_test_gui_present_calls == 1u,
+           "stable batch scanout: deliver four edges and do not repeat a picture");
+    expect(sr_test_scanout_comparisons == 1u,
+           "stable batch scanout: clean observation reused after the first exact compare");
+    MEM_W32(vram, 0xff765432u);
+    s_pending_vblanks = 1u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_gui_present_calls == 2u,
+           "stable batch scanout: a guest write after one batch refreshes the next");
+    s_test_gui_on = 0;
+}
+
+static unsigned s_test_scanout_host_calls;
+
+static void test_scanout_host_writer(void) {
+    if (s_test_scanout_host_calls++ == 0u)
+        MEM_W32(0x04000000u, 0xff0c0b0au);
+}
+
+static void test_display_static_scanout_host_hook(void) {
+    const uint32_t vram = 0x04000000u;
+    reset_fixture();
+    sr_hle_init();
+    s_vbl_next_us = UINT64_MAX;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    s_interrupts_enabled = 1;
+    s_test_scanout_host_calls = 0;
+    MEM_W32(vram, 0xff010203u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff010203u,
+           "host hook scanout: accept the original picture");
+    sched_set_vblank_host(test_scanout_host_writer);
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    sched_set_vblank_host(NULL);
+    expect(s_test_scanout_host_calls == 2u && s_test_gui_present_calls == 2u &&
+               s_test_gui_first_pixel == 0xff0c0b0au,
+           "host hook scanout: write between two episodes refreshes the second picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+}
+
+static void test_display_static_scanout_transient_interrupt(void) {
+    const uint32_t vram = 0x04000000u;
+    const uint32_t entry = 0x08804140u;
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(entry, test_scanout_changing_handler);
+    s_vbl_next_us = UINT64_MAX;
+    s_interrupts_enabled = 1;
+    s_test_scanout_handler_calls = 0;
+    s_test_gui_on = 1;
+    s_test_gui_sample_pixel = 1;
+    MEM_W32(vram, 0xff123456u);
+    expect(display_set(vram, 512, 3, 0) == 0u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: the original picture was accepted");
+
+    CpuState cpu = {0};
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    cpu.r[6] = entry;
+    cpu.r[7] = vram;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_REGISTER_SUBINTR) == 0u,
+           "transient scanout: register VBLANK handler");
+    cpu.r[4] = 30u;
+    cpu.r[5] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_ENABLE_SUBINTR) == 0u,
+           "transient scanout: enable VBLANK handler");
+    const unsigned long presents = s_test_gui_present_calls;
+    const uint32_t delivered = s_vbl_count;
+    s_pending_vblanks = 2u;
+    s_pending_interrupts |= SCHED_INTR_VBLANK;
+    scheduler_service_pending();
+    expect(s_test_scanout_handler_calls == 2u && s_vbl_count == delivered + 2u,
+           "transient scanout: both owed VBLANK episodes and handlers run");
+    expect(s_test_gui_present_calls == presents + 2u && s_test_gui_first_pixel == 0xff123456u,
+           "transient scanout: show the changed picture and then the restored picture");
+    s_test_gui_sample_pixel = 0;
+    s_test_gui_on = 0;
+    sr_test_guest_fn_reset();
+}
+
 static void test_display_gpu_scanout_cpu_writes(void) {
     const uint32_t active = 0x04000000u;
     const uint32_t alias = 0x44000000u;
@@ -47895,6 +49619,108 @@ static uint32_t td1096_decode(uint32_t id, uint32_t pcm, uint32_t outN,
     return sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
 }
 
+/* A mono AT3 track of `frames` synthetic silent 96-byte frames (unit id 0x28, the frame the
+ * bridge selftest decodes): one channel, one sound unit per channel, frame factor 1. */
+enum { TD_MONO_FRAME = 96u };
+static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
+    const uint32_t file_size = TD1096_HEADER + frames * TD_MONO_FRAME;
+    td1096_build_at3_frames(base, 0x0270u, 0u, frames * ATRAC3_FRAME_SAMPLES, 0u);
+    td24c_wr32(base + 4u, file_size - 8u);
+    td24c_wr16(base + 22u, 1u);                   /* channels */
+    td24c_wr32(base + 28u, 4134u);                /* nAvgBytesPerSec */
+    td24c_wr16(base + 32u, TD_MONO_FRAME);        /* blockAlign */
+    td24c_wr32(base + 40u, 2048u);                /* 1 ch * 1024 * s16 */
+    td24c_wr16(base + 44u, 0u);                   /* one sound unit per channel */
+    td24c_wr16(base + 46u, 0u);
+    td24c_wr32(base + 72u, frames * TD_MONO_FRAME);
+    for (uint32_t f = 0; f < frames; f++) {
+        uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
+        memset(&g_mem[frame], 0, TD_MONO_FRAME);
+        g_mem[frame] = 0xa0u;
+    }
+    return file_size;
+}
+
+/* A mono track set without a MOut call decodes to stereo: sceAtracDecodeData writes each sample
+ * on both channels, two words a sample, and sceAtracGetOutputChannel says 2. A MOut call keeps
+ * the output mono (PPSSPP-derived, not PSP-measured; atrac_output_channels). Writing the mono
+ * track mono filled half of a buffer the game plays as stereo, an octave high. */
+static void test_atrac_mono_track_decodes_stereo(void) {
+    enum {
+        TRACK = 0x08002000u,
+        PCM_OUT = 0x08003000u,
+        OUT_N = 0x08004100u,
+        OUT_END = 0x08004104u,
+        OUT_REMAIN = 0x08004108u,
+        OUT_CH = 0x0800410cu,
+        SENTINEL = 0x7777u,
+        WORDS = 2u * ATRAC3_FRAME_SAMPLES + 8u,
+    };
+    for (int mout = 0; mout <= 1; mout++) {
+        reset_fixture();
+        sr_hle_init();
+        const uint32_t size = td_build_at3_mono(TRACK, 2u);
+        const uint32_t id = td24b_dispatch4(mout ? 0x472e3825u /* sceAtracSetMOutDataAndGetID */
+                                                 : NID_SCE_ATRAC_SET_DATA_AND_GET_ID,
+                                            TRACK, size, 0u, 0u);
+        expect(id < 8u, mout ? "mono AT3: sceAtracSetMOutDataAndGetID takes the mono track"
+                             : "mono AT3: sceAtracSetDataAndGetID takes the mono track");
+        if (id >= 8u) continue;
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == 1u,
+               "mono AT3: sceAtracGetChannel reports the track's one channel");
+        MEM_W32(OUT_CH, 0xdeadbeefu);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_GET_OUTPUT_CHANNEL, id, OUT_CH, 0u, 0u) == 0u &&
+                   MEM_R32(OUT_CH) == (mout ? 1u : 2u),
+               mout ? "mono AT3: sceAtracGetOutputChannel reports mono output after a MOut call"
+                    : "mono AT3: sceAtracGetOutputChannel reports stereo output without a MOut call");
+        for (uint32_t w = 0; w < WORDS; w++) MEM_W16(PCM_OUT + w * 2u, SENTINEL);
+        /* The stereo write of a mono track is PPSSPP-derived: its first use names that once. */
+        static const char kMonoAsStereoNote[] =
+            "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData writes mono ID";
+        char note_log[2048];
+        FILE *note_capture = NULL;
+        int note_saved_fd = -1;
+        int note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+        const uint32_t rc = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+        note_log[0] = '\0';
+        if (note_capturing)
+            hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+        expect(note_capturing && count_occurrences(note_log, kMonoAsStereoNote) == (mout ? 0 : 1),
+               mout ? "mono AT3: a MOut track's decode writes no mono-as-stereo note"
+                    : "mono AT3: the first stereo decode of a mono track logs the PPSSPP-derived note once");
+        const uint32_t n = MEM_R32(OUT_N);
+        expect(rc == 0u && n > 0u && n <= ATRAC3_FRAME_SAMPLES,
+               "mono AT3: the first sceAtracDecodeData returns samples");
+        if (rc != 0u || n == 0u || n > ATRAC3_FRAME_SAMPLES) continue;
+        const uint32_t written = mout ? n : 2u * n;
+        int all_written = 1, past_untouched = 1;
+        for (uint32_t w = 0; w < written; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) == SENTINEL) all_written = 0;
+        for (uint32_t w = written; w < written + 8u; w++)
+            if (MEM_R16(PCM_OUT + w * 2u) != SENTINEL) past_untouched = 0;
+        expect(all_written && past_untouched,
+               mout ? "mono AT3: after a MOut call DecodeData writes one word a sample and no more"
+                    : "mono AT3: without a MOut call DecodeData writes two words a sample and no more");
+        if (!mout) {
+            int pairs_equal = 1;
+            for (uint32_t i = 0; i < n; i++)
+                if (MEM_R16(PCM_OUT + i * 4u) != MEM_R16(PCM_OUT + i * 4u + 2u)) pairs_equal = 0;
+            expect(pairs_equal, "mono AT3: each stereo frame carries the mono sample on both channels");
+            note_capturing = hle_data_stderr_capture_begin(&note_capture, &note_saved_fd);
+            const uint32_t rc2 = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN);
+            note_log[0] = '\0';
+            if (note_capturing)
+                hle_data_stderr_capture_end(note_capture, note_saved_fd, note_log, sizeof(note_log));
+            expect(note_capturing && rc2 == 0u && MEM_R32(OUT_N) > 0u &&
+                       strstr(note_log, kMonoAsStereoNote) == NULL,
+                   "mono AT3: the next stereo decode of the mono track does not repeat the note");
+        }
+        (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+}
+
 static void test_at3_synthetic_decode_bookkeeping(void) {
     enum {
         TRACK = 0x08002000u,
@@ -47990,27 +49816,30 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
      * delay 0 or 955..1797 gives 1024 - ((delay + 69) mod 1024) samples, a
      * delay of 1..954 is refused by every decode with 0x80630002 and 0 samples,
      * and the next-sample query before the call already reports the length.
-     * The position after the call is the samples returned. */
+     * The position after the call is the samples returned. From delay 1387 the
+     * fact samples + delay + 69 must fit the data frames (#3703), so those rows
+     * use the frame and sample counts of the measured tracks. */
     {
-        static const struct { uint32_t delay, ret, samples; const char *what; } rows[] = {
-            {0u, 0u, 955u, "AT3 fact delay 0 gives a 955-sample first call"},
-            {1024u, 0u, 955u, "AT3 fact delay 1024 gives a 955-sample first call"},
-            {955u, 0u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
-            {956u, 0u, 1023u, "AT3 fact delay 956 gives a 1023-sample first call"},
-            {1387u, 0u, 592u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
-            {1797u, 0u, 182u, "AT3 fact delay 1797 gives a 182-sample first call"},
-            {500u, 0x80630002u, 0u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
-            {100u, 0x80630002u, 0u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
-            {1u, 0x80630002u, 0u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
+        static const struct { uint32_t delay, ret, samples, frames, fact; const char *what; } rows[] = {
+            {0u, 0u, 955u, 1u, 1024u, "AT3 fact delay 0 gives a 955-sample first call"},
+            {1024u, 0u, 955u, 1u, 1024u, "AT3 fact delay 1024 gives a 955-sample first call"},
+            {955u, 0u, 1024u, 1u, 1024u, "AT3 fact delay 955 gives a 1024-sample first call"},
+            {956u, 0u, 1023u, 1u, 1024u, "AT3 fact delay 956 gives a 1023-sample first call"},
+            {1387u, 0u, 592u, 3u, 1024u, "AT3 fact delay 1387 (a retail track's) gives a 592-sample first call"},
+            {1797u, 0u, 182u, 4u, 2048u, "AT3 fact delay 1797 gives a 182-sample first call"},
+            {500u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 500 is refused by the first decode with 0x80630002"},
+            {100u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 100 is refused by the first decode with 0x80630002"},
+            {1u, 0x80630002u, 0u, 1u, 1024u, "AT3 fact delay 1 is refused by the first decode with 0x80630002"},
         };
         for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
             uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3,
                                            0u, 0u, 0u);
             expect(rid < 8u, "AT3 fact-delay leg allocates a context");
             if (rid >= 8u) return;
-            td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES,
+            td1096_build_at3_frames(TRACK, 0x0270u, rows[r].frames, rows[r].fact,
                                     rows[r].delay);
-            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK, 380u, 0u) == 0u,
+            expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, rid, TRACK,
+                                   TD1096_HEADER + rows[r].frames * TD1096_FRAME, 0u) == 0u,
                    "AT3 SetData accepts the fact-delay leg's track");
             const uint32_t length = 1024u - (rows[r].delay + 69u) % 1024u;
             MEM_W32(OUT_N, 0xffffffffu);
@@ -48290,7 +50119,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
 
     td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2048u);
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == AT1096_BAD_CODEC_PARAMS,
-           "#1096: sceAtracSetData refuses an 8-byte fact chunk with delay 2048 (0x80630008)");
+           "#1096: sceAtracSetData refuses a delay-2048 track whose samples overrun its one frame (0x80630008)");
     expect(td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA,
            "#1096: the DecodeData after the refused SetData returns 0x80630010");
 
@@ -48303,22 +50132,135 @@ static void test_at3_set_data_delay_2048_1096(void) {
            "#1096: and decodes it (955-sample first call)");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 
-    /* The measured boundary (PSP-AT3-002, 2026-10-31): 1797 is accepted, 1855 and 2047 are refused. */
+    /* sceAtracSetData's fit rule, MEASURED on a PSP-3000 (system software 6.61, XMB context;
+     * #3703, PSP-AT3-002 at3-delay-sweep, 2026-12-04,
+     * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404): a plain
+     * stereo AT3 track of 304-byte frames is accepted exactly when its fact samples + delay + 69
+     * fit its data frames x 1024, with no upper delay bound; one sample over is refused with
+     * 0x80630008 and leaves no data. Each row is one measured track: SetData's result, and for an
+     * accepted track the next-sample count before the first decode and the per-call counts of up
+     * to five sceAtracDecodeData calls (the frames are silent, so which samples are output is not
+     * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
+     * header td1096_build_at3_frames writes. `checked` calls are compared, and the end flag
+     * only when every measured call is: where the data holds more than samples + delay + 69,
+     * the HLE ends a whole frame early (its position counts the first call's dropped samples),
+     * so only the calls before the PSP's last are pinned there (#3776). */
+    {
+        enum { M_TRACK = 0x08100000u, M_HALF = TD1096_FRAME / 2u };
+        static const struct {
+            uint32_t frames, samples, delay, ret;
+            uint32_t calls[5];
+            unsigned ncalls, checked;
+            int ends;
+            const char *what;
+        } measured[] = {
+            {3u, 1024u, 1387u, 0u, {592u, 432u}, 2u, 1u, 1, "#3703: 3 frames, 1024 samples, delay 1387 fits: accepted, first call 592"},
+            {4u, 2048u, 1797u, 0u, {182u, 1024u, 842u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1797 fits: accepted, 182, 1024"},
+            {4u, 2300u, 1797u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2300 samples, delay 1797 overruns: refused"},
+            {4u, 2048u, 1855u, 0u, {124u, 1024u, 900u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1855 fits: accepted, 124, 1024"},
+            {4u, 2172u, 1855u, 0u, {124u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2172 samples, delay 1855 fits exactly: 124, 1024, 1024 (end)"},
+            {4u, 2173u, 1855u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2173 samples, delay 1855 is one over: refused"},
+            {3u, 1089u, 1914u, 0u, {65u, 1024u}, 2u, 2u, 1, "#3703: 3 frames, 1089 samples, delay 1914 fits exactly: 65, 1024 (end)"},
+            {3u, 1090u, 1914u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 3 frames, 1090 samples, delay 1914 is one over: refused"},
+            {64u, 61440u, 1914u, 0u, {65u, 1024u, 1024u, 1024u, 1024u}, 5u, 5u, 0, "#3703: 64 frames, 61440 samples, delay 1914 fits: 65, then 1024 each"},
+            {4u, 2049u, 1978u, 0u, {1u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2049 samples, delay 1978 fits exactly: 1, 1024, 1024 (end)"},
+            {4u, 2050u, 1978u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2050 samples, delay 1978 is one over: refused"},
+            {4u, 2048u, 1979u, 0u, {1024u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1979 fits exactly: accepted, 1024, 1024 (end)"},
+            {4u, 2049u, 1979u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2049 samples, delay 1979 is one over: refused"},
+            {4u, 2027u, 2000u, 0u, {1003u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2027 samples, delay 2000 fits exactly: 1003, 1024 (end)"},
+            {5u, 2048u, 2047u, 0u, {956u, 1024u, 68u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2047 fits: accepted, 956, 1024"},
+            {5u, 2048u, 2048u, 0u, {955u, 1024u, 69u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2048 fits: accepted, 955, 1024"},
+            {5u, 2051u, 3000u, 0u, {3u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 5 frames, 2051 samples, delay 3000 fits exactly: 3, 1024, 1024 (end)"},
+            {6u, 1024u, 3072u, 0u, {955u, 69u}, 2u, 1u, 1, "#3703: 6 frames, 1024 samples, delay 3072 fits: accepted, first call 955"},
+        };
+        for (unsigned r = 0; r < sizeof(measured) / sizeof(measured[0]); r++) {
+            const uint32_t frames = measured[r].frames;
+            td1096_build_at3_frames(M_TRACK, 0x0270u, frames, measured[r].samples, measured[r].delay);
+            td24c_wr16(M_TRACK + 44u, 0u);   /* plain stereo, as the probe's tracks */
+            td24c_wr16(M_TRACK + 46u, 0u);
+            for (uint32_t f = 0; f < frames; f++) {
+                const uint32_t frame = M_TRACK - 0x08000000u + TD1096_HEADER + f * TD1096_FRAME;
+                g_mem[frame + TD1096_FRAME - 2u] = 0u;
+                g_mem[frame + M_HALF] = 0xa0u;   /* the second channel's own sound unit */
+            }
+            id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+            expect(id < 8u, "#3703: a context for the measured track");
+            if (id >= 8u) return;
+            const uint32_t set = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, M_TRACK,
+                                                 TD1096_HEADER + frames * TD1096_FRAME, 0u);
+            int ok = set == measured[r].ret;
+            if (ok && measured[r].ret) {
+                ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA;
+            } else if (ok) {
+                MEM_W32(OUT_N, 0xffffffffu);
+                ok = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
+                     MEM_R32(OUT_N) == measured[r].calls[0];
+                for (unsigned c = 0; ok && c < measured[r].checked; c++) {
+                    const int last = measured[r].ends && c + 1u == measured[r].ncalls;
+                    ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == 0u &&
+                         MEM_R32(OUT_N) == measured[r].calls[c] &&
+                         (measured[r].checked < measured[r].ncalls ||
+                          MEM_R32(OUT_END) == (last ? 1u : 0u));
+                }
+            }
+            expect(ok, measured[r].what);
+            (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+        }
+    }
+
+    /* Where the rule starts: from 1387, the lowest delay of the #3703 sweep, an overrun is
+     * refused (measured from 1797; at 1387 .. 1796 it follows from the rule holding at every
+     * delay tried). Below 1387 the rule is not applied: the #3703 synthetic delay-0 tracks were
+     * refused for a reason not yet established, so a low delay keeps its acceptance. */
     id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 2047u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 2047 is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1855u);
-    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0x80630008u,
-           "#1096: delay 1855, the lowest refused, is refused by SetData with 0x80630008");
-    (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
-    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1797u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1386u);
     expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) == 0u,
-           "#1096: delay 1797, the highest measured accepted, is accepted");
+           "#1096: delay 1386, below the fit rule, is accepted whatever the data length");
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+    td1096_build_at3_frames(TRACK, 0x0270u, 1u, ATRAC3_FRAME_SAMPLES, 1387u);
+    expect(id < 8u && td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 380u, 0u) ==
+                          AT1096_BAD_CODEC_PARAMS,
+           "#3703: delay 1387 whose samples overrun the one frame is refused with 0x80630008");
+    if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
+    /* The measured 2026-10-31 stream's shape (#1096): 52964 bytes, frames from byte 76, so 52888
+     * data bytes, 173.97 frames of 304. With its 176256 fact samples 1797 was accepted and 1855
+     * refused on the PSP. Counting the partial last frame (174 frames, 178176 samples) keeps
+     * 1797 accepted, where 173 frames would refuse it; a delay-1914 track of that shape filling
+     * 174 frames exactly is accepted, one sample more refused (the round-up stays INFERRED:
+     * every #3703 track held whole frames). */
+    {
+        enum { BIG = 0x08100000u, BIG_FILE = 52964u, BIG_DATA = BIG_FILE - TD1096_HEADER,
+               BIG_FIT = 174u * 1024u - 1914u - 69u, FIT_FRAMES = 3u, FIT_DELAY = 1914u,
+               FIT_SAMPLES = FIT_FRAMES * 1024u - FIT_DELAY - 69u };
+        static const struct { uint32_t samples, delay, ret; const char *what; } big[] = {
+            {176256u, 1797u, 0u, "#1096: 52964-byte shape: delay 1797 is accepted, as measured"},
+            {176256u, 1855u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: delay 1855 is refused, as measured"},
+            {BIG_FIT, 1914u, 0u, "#1096: 52964-byte shape: delay 1914 filling 174 frames is accepted (the partial last frame counts)"},
+            {BIG_FIT + 1u, 1914u, AT1096_BAD_CODEC_PARAMS, "#1096: 52964-byte shape: one sample past 174 frames is refused"},
+        };
+        for (unsigned r = 0; r < sizeof(big) / sizeof(big[0]); r++) {
+            td1096_build_at3_frames(BIG, 0x0270u, (BIG_DATA + TD1096_FRAME - 1u) / TD1096_FRAME,
+                                    big[r].samples, big[r].delay);
+            td24c_wr32(BIG + 4u, BIG_FILE - 8u);
+            td24c_wr32(BIG + 72u, BIG_DATA);
+            uint32_t rid = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, BIG, BIG_FILE, 0u, 0u);
+            expect(big[r].ret ? rid == big[r].ret : rid < 8u, big[r].what);
+            if (rid < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, rid, 0u, 0u, 0u);
+        }
+        /* A data chunk claiming more bytes than the RIFF holds counts only up to the RIFF end
+         * (a project-authored bound). */
+        td1096_build_at3_frames(TRACK, 0x0270u, FIT_FRAMES, FIT_SAMPLES + 1024u, FIT_DELAY);
+        td24c_wr32(TRACK + 72u, (FIT_FRAMES + 1u) * TD1096_FRAME);
+        expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK,
+                               TD1096_HEADER + FIT_FRAMES * TD1096_FRAME, 0u, 0u) ==
+                   AT1096_BAD_CODEC_PARAMS,
+               "#1096: a data chunk size past the RIFF end does not let a delay-1914 overrun through");
+        id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+        expect(id == 0u, "#1096: the refused overrun tracks left every ID free");
+        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
 
     /* The *AndGetID call shares the analysis (UNMEASURED beyond SetData) and
      * hands out no ID for a refused track. */
@@ -56109,8 +58051,7 @@ static void test_partition_ends_at_lowest_live_stack(void) {
     sr_hle_init();
     upper = sched_create_thread(0x2000u, 32, 0x8000u);
     upper_floor = sched_guest_stack_floor();
-    /* sceKernelAllocMemoryBlock type 1 is the High path (sceKernelAllocPartitionMemory's type 1
-     * is placed Low here). */
+    /* sceKernelAllocMemoryBlock type 1 is the High path. */
     title_hle_write_cstr(FIXTURE_LOW_RAM(0x00280010u), "high");
     const uint32_t high = memblock_alloc(FIXTURE_LOW_RAM(0x00280010u), 1u, 0x8000u, 0u);
     expect(high != 0x800200d9u && high < 0x80000000u && high != 0u, "a High block is allocated");
@@ -56895,7 +58836,8 @@ static void test_alloc_block_at_fixed_address(void) {
     expect(sr_syscall(&cpu, NID_GET_HEAD) == base0 + 0x100u,
            "re-reserved head is the requested address");
 
-    /* Phase C: handler type 2, partition bounds, and the type-1/3 fallthrough. */
+    /* Phase C: handler type 2, partition bounds, and types 1 and 3 (PSP-KERNEL-PARTITION-001;
+     * test_psp_measured_partition_place_20261208 replays their placement). */
     reset_fixture();
     sr_hle_test_partition_reset();
     sr_hle_init();
@@ -56905,8 +58847,11 @@ static void test_alloc_block_at_fixed_address(void) {
     cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 1u; cpu.r[7] = 0x100u;
     uint32_t uid_h1 = sr_syscall(&cpu, NID_ALLOC_PART);
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_h1;
-    expect(sr_syscall(&cpu, NID_GET_HEAD) == base0,
-           "type 1 High is served bottom-up like Low today (pre-existing fake)");
+    const uint32_t h1_head = sr_syscall(&cpu, NID_GET_HEAD);
+    expect(uid_h1 < 0x80000000u && h1_head != 0u && h1_head > base0,
+           "type 1 High is not served bottom-up from the heap base");
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_h1;
+    expect(sr_syscall(&cpu, NID_FREE_PART) == 0u, "the type 1 High block frees cleanly");
     uint32_t R2 = base0 + 0x20000u;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 2u; cpu.r[7] = 0x800u; cpu.r[8] = R2;
@@ -56934,10 +58879,14 @@ static void test_alloc_block_at_fixed_address(void) {
            "type-2 handler refuses size 0 with MEMBLOCK_ALLOC_FAILED and places nothing");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 3u; cpu.r[7] = 0x100u;
+    expect(sr_syscall(&cpu, NID_ALLOC_PART) == 0x800200e4u,
+           "type 3 with alignment 0 is ILLEGAL_ALIGNMENT_SIZE");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 3u; cpu.r[7] = 0x100u; cpu.r[8] = 0x100u;
     uint32_t uid_t3 = sr_syscall(&cpu, NID_ALLOC_PART);
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = uid_t3;
-    expect(sr_syscall(&cpu, NID_GET_HEAD) == base0 + 0x100u,
-           "type 3 keeps the pre-existing Low fallthrough behaviour");
+    expect(sr_syscall(&cpu, NID_GET_HEAD) == base0,
+           "type 3 with alignment 0x100 takes the lowest free address, the heap base");
     expect(sr_alloc_block_at(top - 0x800u, 0x1000u, "ov") == FAIL,
            "reservation crossing the partition top fails");
     expect(sr_alloc_block_at(0xFFFFFF00u, 0x200u, "ov") == FAIL,
@@ -58020,9 +59969,9 @@ static void test_tlspl_highmem_pool(void) {
  * where sceKernelCreateTlspl places a pool, replayed through the production NIDs in both
  * partition layouts. The probe brackets the free memory with a Low and a High 0x100 block and
  * records every address as a distance from one of them; the same distances are asserted here,
- * row by row. The probe takes its High blocks with sceKernelAllocPartitionMemory type 1, which
- * this runtime still places as a Low block (h_AllocPartitionMemory), so the High blocks here
- * come from sceKernelAllocMemoryBlock type 1 (h_AllocMemoryBlock). Not replayed:
+ * row by row. The probe takes its High blocks with sceKernelAllocPartitionMemory type 1; the High
+ * blocks here come from sceKernelAllocMemoryBlock type 1 (h_AllocMemoryBlock), which takes the
+ * same High path (alloc_block_high). Not replayed:
  * tls-fragmentation and the distance between the brackets, which are the console's memory state,
  * and the free-size words, because the free total carries a 0x100 tail per block slot
  * (h_TotalFreeMemSize). */
@@ -59056,6 +61005,341 @@ static void test_partition_alloc_size_zero_refused(void) {
             (void)sr_syscall(&cpu, 0xb6d61d02u);
         }
     }
+}
+
+/* PSP-KERNEL-PARTITION-001 (2026-12-08, PSP-3000 6.61, partition 2; docs/HARDWARE_ORACLE.md):
+ * where sceKernelAllocPartitionMemory places each block type, replayed through the production NID
+ * in a partition based in user RAM, as a game's is. The PSP's addresses are its memory state; the
+ * rules are asserted relative to this partition's own top and lowest free address. */
+static uint32_t pp_alloc(uint32_t type, uint32_t size, uint32_t arg) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = type; cpu.r[7] = size; cpu.r[8] = arg;
+    return sr_syscall(&cpu, 0x237dbd4fu);                 /* sceKernelAllocPartitionMemory */
+}
+
+static uint32_t pp_head(uint32_t uid) {
+    if (uid == 0u || uid >= 0x80000000u) return 0u;
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = uid;
+    return sr_syscall(&cpu, 0x9d9a5ba1u);                 /* sceKernelGetBlockHeadAddr */
+}
+
+static void pp_release(uint32_t uid) {
+    if (uid == 0u || uid >= 0x80000000u) return;
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = uid;
+    (void)sr_syscall(&cpu, 0xb6d61d02u);                  /* sceKernelFreePartitionMemory */
+}
+
+static void test_psp_measured_partition_place_20261208(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+
+    /* pp-high-pair, pp-high-sizes: High is top-down and packed, each size rounded up to 256. */
+    const uint32_t a = pp_alloc(1u, 0x100u, 0u), b = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t ha = pp_head(a), hb = pp_head(b);
+    expect(ha != 0u && hb == ha - 0x100u,
+           "partition-place pp-high-pair: a second High 0x100 block lies 0x100 below the first");
+    const uint32_t c = pp_alloc(1u, 0x101u, 0u), d = pp_alloc(1u, 0x1u, 0u);
+    expect(pp_head(c) == hb - 0x200u && pp_head(d) == hb - 0x300u,
+           "partition-place pp-high-sizes: High 0x101 takes a 0x200 slot below the pair, High 0x1 a "
+           "0x100 slot below that");
+    pp_release(d); pp_release(c); pp_release(b); pp_release(a);
+    const uint32_t top = ha + 0x100u;   /* the end of the highest free range */
+    uint32_t e = pp_alloc(1u, 0x1000u, 0u);
+    const uint32_t he = pp_head(e);
+    pp_release(e);
+    e = pp_alloc(1u, 0x10u, 0u);
+    expect(he == top - 0x1000u && pp_head(e) == ha,
+           "partition-place pp-high-sizes: alone, High 0x1000 ends at the top and High 0x10 lies where "
+           "the first High 0x100 did");
+    pp_release(e);
+
+    /* pp-high-addr-arg: the 5th argument is ignored for Low and High, even one that is no power
+     * of two. */
+    const uint32_t lref = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t low_l = pp_head(lref);
+    pp_release(lref);
+    uint32_t hi_arg = pp_alloc(1u, 0x100u, 0x1000u);
+    const uint32_t hi_arg_head = pp_head(hi_arg);
+    pp_release(hi_arg);
+    uint32_t lo_arg = pp_alloc(0u, 0x100u, 0x1000u);
+    const uint32_t lo_arg_head = pp_head(lo_arg);
+    pp_release(lo_arg);
+    expect(ha != 0u && low_l != 0u && hi_arg_head == ha && lo_arg_head == low_l,
+           "partition-place pp-high-addr-arg: a 5th argument 0x1000 is ignored for High and Low");
+    hi_arg = pp_alloc(1u, 0x100u, 3u);
+    lo_arg = pp_alloc(0u, 0x100u, 0x60u);
+    expect(hi_arg < 0x80000000u && lo_arg < 0x80000000u && ha != 0u && low_l != 0u &&
+               pp_head(hi_arg) == ha && pp_head(lo_arg) == low_l,
+           "partition-place: a 5th argument that is no power of two is ignored for High and Low");
+    pp_release(lo_arg); pp_release(hi_arg);
+
+    /* pp-high-aligned-*: (top - size) rounded down to the alignment. A held High block brings the
+     * top to 0x...ee00, as on the PSP (0x0b7eee00), so every row discriminates. */
+    const uint32_t pad = pp_alloc(1u, 0x1200u, 0u);
+    const uint32_t t = pp_head(pad);
+    static const uint32_t high_aligns[] = {0x10u, 0x40u, 0x100u, 0x1000u, 0x10000u};
+    int high_aligned_ok = t == top - 0x1200u, high_aligned_rounded = 1;
+    for (size_t i = 0; i < sizeof high_aligns / sizeof high_aligns[0]; i++) {
+        const uint32_t al = high_aligns[i];
+        const uint32_t mask = al < 0x100u ? ~0xffu : ~(al - 1u);
+        for (uint32_t size = 0x1000u; size <= 0x1100u; size += 0x100u) {
+            const uint32_t uid = pp_alloc(4u, size, al);
+            const uint32_t head = pp_head(uid);
+            if (head != ((t - size) & mask)) high_aligned_ok = 0;
+            if (al >= 0x1000u && head != ((t - size) & ~(al - 1u))) high_aligned_rounded = 0;
+            pp_release(uid);
+        }
+    }
+    expect(high_aligned_ok,
+           "partition-place pp-high-aligned: HighAligned 0x1000 and 0x1100 lie at (top - size) rounded "
+           "down to alignments 0x10 to 0x10000");
+    expect(high_aligned_rounded,
+           "partition-place pp-high-aligned-1000/10000: alignment 0x1000 and 0x10000 round the address "
+           "down (top 0x...ee00: 0x...d000 for both sizes)");
+    /* pp-high-aligned-gap: a High block after a HighAligned one still ends at the top. */
+    const uint32_t hgap = pp_alloc(4u, 0x1000u, 0x10000u);
+    const uint32_t hgap_y = pp_alloc(1u, 0x100u, 0u);
+    expect(pp_head(hgap) == ((t - 0x1000u) & ~0xffffu) && pp_head(hgap_y) == t - 0x100u,
+           "partition-place pp-high-aligned-gap: High 0x100 after a HighAligned 0x10000 block takes "
+           "the top");
+    pp_release(hgap_y); pp_release(hgap); pp_release(pad);
+
+    /* pp-low-aligned-*: the lowest free address rounded up to the alignment. A held Low block
+     * leaves the lowest free address off a 64 KiB boundary. */
+    uint32_t lpad = 0u, l = low_l;
+    if ((l & 0xffffu) == 0u) {
+        lpad = pp_alloc(0u, 0x100u, 0u);
+        l = pp_head(lpad) + 0x100u;
+    }
+    static const uint32_t low_aligns[] = {0x10u, 0x40u, 0x100u, 0x1000u, 0x10000u};
+    int low_aligned_ok = 1;
+    for (size_t i = 0; i < sizeof low_aligns / sizeof low_aligns[0]; i++) {
+        const uint32_t al = low_aligns[i] < 0x100u ? 0x100u : low_aligns[i];
+        const uint32_t uid = pp_alloc(3u, 0x1000u, low_aligns[i]);
+        if (pp_head(uid) != ((l + al - 1u) & ~(al - 1u))) low_aligned_ok = 0;
+        pp_release(uid);
+    }
+    expect(low_aligned_ok && (l & 0xffffu) != 0u,
+           "partition-place pp-low-aligned: LowAligned 0x1000 lies at the lowest free address rounded "
+           "up to alignments 0x10 to 0x10000 (that address is 256-aligned here, so the 256-byte "
+           "minimum for 0x10 and 0x40, inferred and not measured, is asserted in "
+           "test_partition_place_inferred_rules)");
+    /* pp-low-aligned-gap: a later Low block takes the gap below the aligned one. */
+    const uint32_t lgap = pp_alloc(3u, 0x1000u, 0x10000u);
+    const uint32_t lgap_y = pp_alloc(0u, 0x100u, 0u);
+    expect(pp_head(lgap) == ((l + 0xffffu) & ~0xffffu) && pp_head(lgap_y) == l,
+           "partition-place pp-low-aligned-gap: Low 0x100 after a LowAligned 0x10000 block takes the "
+           "gap below it");
+    pp_release(lgap_y); pp_release(lgap); pp_release(lpad);
+
+    /* pp-align-invalid: 0, 3 and 0x60 are ILLEGAL_ALIGNMENT_SIZE for both aligned types; 0x1000000
+     * is accepted. */
+    static const uint32_t bad[] = {0u, 3u, 0x60u};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        const uint32_t lo = pp_alloc(3u, 0x1000u, bad[i]), hi = pp_alloc(4u, 0x1000u, bad[i]);
+        pp_release(lo); pp_release(hi);
+        expect(lo == 0x800200e4u && hi == 0x800200e4u,
+               "partition-place pp-align-invalid: LowAligned and HighAligned with alignment 0, 3 or "
+               "0x60 are 0x800200E4");
+    }
+    const uint32_t big_lo = pp_alloc(3u, 0x1000u, 0x1000000u);
+    const uint32_t big_lo_head = pp_head(big_lo);
+    pp_release(big_lo);
+    const uint32_t big_hi = pp_alloc(4u, 0x1000u, 0x1000000u);
+    const uint32_t big_hi_head = pp_head(big_hi);
+    pp_release(big_hi);
+    expect(big_lo < 0x80000000u && big_lo_head != 0u && big_hi < 0x80000000u && big_hi_head != 0u,
+           "partition-place pp-align-invalid: alignment 0x1000000 is accepted by both aligned types");
+    expect((big_lo_head & 0xffffffu) == 0u && (big_hi_head & 0xffffffu) == 0u,
+           "partition-place: an alignment 0x1000000 block lies on 16 MiB (the runtime's rule, inferred: "
+           "the PSP row recorded only that the call is accepted, not where the block lies)");
+
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* The partition-placement rules PSP-KERNEL-PARTITION-001 did not measure, which the runtime infers
+ * (src/rt/hle.c alloc_block_low_aligned, src/rt/sched.c sched_partition_alloc_high_aligned):
+ * replayed through the production NID so a change to them is seen. Each message says "inferred". */
+static void test_partition_place_inferred_rules(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char msg[256];
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+
+    /* HighAligned and fragmented free memory. The highest free range [x, x + 0x2000) holds a 0x1000
+     * block, but (its top - 0x1000) rounded down to 0x10000 lies below x, inside the High block c
+     * under it. The block must not start there (memory in use); it goes to the next lower range. */
+    const uint32_t probe = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t top = pp_head(probe) + 0x100u;
+    pp_release(probe);
+    const uint32_t x = ((top - 0xa100u) & ~0xffffu) + 0x8000u;   /* x % 0x10000 == 0x8000 */
+    const uint32_t a = pp_alloc(1u, top - 0x2000u - x, 0u);       /* [x + 0x2000, top) */
+    const uint32_t b = pp_alloc(1u, 0x2000u, 0u);                 /* [x, x + 0x2000) */
+    const uint32_t c = pp_alloc(1u, 0x8100u, 0u);                 /* [x - 0x8100, x) */
+    expect(probe < 0x80000000u && pp_head(a) == x + 0x2000u && pp_head(b) == x &&
+               pp_head(c) == x - 0x8100u,
+           "partition-place inferred: three High blocks lie packed below the top");
+    pp_release(b);
+    const uint32_t h = pp_alloc(4u, 0x1000u, 0x10000u);
+    const uint32_t hh = pp_head(h);
+    const uint32_t c_lo = x - 0x8100u;
+    snprintf(msg, sizeof msg,
+             "partition-place: a HighAligned block never starts below its free range, over the High "
+             "block under it (head 0x%08x, that block [0x%08x, 0x%08x))", hh, c_lo, x);
+    expect(h < 0x80000000u && hh != 0u && !(hh < x && hh + 0x1000u > c_lo), msg);
+    snprintf(msg, sizeof msg,
+             "partition-place inferred, not measured: a HighAligned block the highest free range holds "
+             "only unaligned goes to the next lower range (head 0x%08x, want 0x%08x)",
+             hh, (c_lo - 0x1000u) & ~0xffffu);
+    expect(hh == ((c_lo - 0x1000u) & ~0xffffu), msg);
+    const uint32_t hole = pp_alloc(1u, 0x2000u, 0u);
+    expect(pp_head(hole) == x,
+           "partition-place inferred: the passed-over range stays free for a High block that fits it");
+    pp_release(hole); pp_release(h); pp_release(c); pp_release(a);
+
+    /* LowAligned exact fit: a freed Low block of exactly the size is taken (first fit in address
+     * order, inferred). */
+    const uint32_t f = pp_alloc(0u, 0x1000u, 0u), g = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t hf = pp_head(f);
+    pp_release(f);
+    const uint32_t la = pp_alloc(3u, 0x1000u, 0x100u);
+    snprintf(msg, sizeof msg,
+             "partition-place inferred, not measured: LowAligned 0x1000 takes a freed block of exactly "
+             "0x1000 bytes (head 0x%08x, want 0x%08x)", pp_head(la), hf);
+    expect(f < 0x80000000u && g < 0x80000000u && hf != 0u && pp_head(la) == hf, msg);
+    pp_release(la);
+
+    /* LowAligned 256-byte minimum: an Addr block of 0x234 bytes at the freed block's start leaves a
+     * free block starting off 256 bytes. A LowAligned block with alignment 0x10 starts 256-aligned,
+     * where a Low block from the same free block does (test_partition_low_from_unaligned_free_block_
+     * is_aligned). */
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = 2u; cpu.r[5] = 0u; cpu.r[6] = 2u; cpu.r[7] = 0x234u; cpu.r[8] = hf;
+    const uint32_t fixed = sr_syscall(&cpu, 0x237dbd4fu);    /* sceKernelAllocPartitionMemory */
+    const uint32_t l10 = pp_alloc(3u, 0x100u, 0x10u);
+    const uint32_t hl10 = pp_head(l10);
+    pp_release(l10);
+    const uint32_t low = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t hlow = pp_head(low);
+    pp_release(low);
+    snprintf(msg, sizeof msg,
+             "partition-place inferred, not measured: LowAligned with alignment 0x10 starts on 256 bytes "
+             "as a Low block does (head 0x%08x, Low 0x%08x, want 0x%08x)", hl10, hlow, hf + 0x300u);
+    expect(fixed < 0x80000000u && hl10 == hf + 0x300u && hlow == hf + 0x300u, msg);
+    pp_release(fixed); pp_release(g);
+
+    /* The same guard for a HighAligned request the arena cannot hold, served from a block freed below
+     * the bump pointer (partition_hole_alloc_high_aligned). Low blocks fill the partition to 0x800
+     * under its top; the freed block [hx, hx + 0x2000), hx % 0x10000 == 0x8000, lies above the Low
+     * block k. (its top - 0x1000) rounded down to 0x10000 lies inside k: the block must not start
+     * there. Where it goes instead is not asserted. */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t hprobe = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t ptop = pp_head(hprobe) + 0x100u;
+    pp_release(hprobe);
+    const uint32_t lprobe = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t k_lo = pp_head(lprobe);
+    pp_release(lprobe);
+    const uint32_t hx = ((k_lo + 0xffffu) & ~0xffffu) + 0x8000u;   /* hx % 0x10000 == 0x8000 */
+    const uint32_t k = pp_alloc(0u, hx - k_lo, 0u);                  /* [k_lo, hx) */
+    const uint32_t m = pp_alloc(0u, 0x2000u, 0u);                    /* [hx, hx + 0x2000) */
+    const uint32_t n = pp_alloc(0u, ptop - 0x800u - (hx + 0x2000u), 0u);
+    expect(hprobe < 0x80000000u && pp_head(k) == k_lo && pp_head(m) == hx && pp_head(n) == hx + 0x2000u,
+           "partition-place inferred: three Low blocks fill the partition to 0x800 under its top");
+    pp_release(m);
+    const uint32_t hh2 = pp_alloc(4u, 0x1000u, 0x10000u);
+    const uint32_t hh2_head = pp_head(hh2);
+    snprintf(msg, sizeof msg,
+             "partition-place: a HighAligned block from a freed block never starts below that block, over "
+             "the Low block under it (head 0x%08x, that block [0x%08x, 0x%08x))", hh2_head, k_lo, hx);
+    expect(!(hh2 < 0x80000000u && hh2_head < hx && hh2_head + 0x1000u > k_lo), msg);
+    /* The alignment itself is the measured rule ((top - size) rounded down, pp-high-aligned-10000):
+     * if the request is served, its head lies on 0x10000. */
+    snprintf(msg, sizeof msg,
+             "partition-place pp-high-aligned-10000: a HighAligned block served from a freed block lies "
+             "on its alignment 0x10000 (head 0x%08x)", hh2_head);
+    expect(hh2 >= 0x80000000u || (hh2_head & 0xffffu) == 0u, msg);
+    pp_release(hh2); pp_release(n); pp_release(k);
+
+    /* HighAligned from freed blocks that do hold the aligned block: Low blocks fill the partition to
+     * 0x800 under its top, so the arena holds no range, and two freed blocks [ya, ya + 0x2000) and
+     * [yb, yb + 0x2000), ya and yb on 64 KiB, each hold a 0x1000 block at alignment 0x10000. The
+     * head is (the free block's top - 0x1000) rounded down to 0x10000, the measured HighAligned rule
+     * (PSP-KERNEL-PARTITION-001 pp-high-aligned-10000), which is ya or yb. That the higher block is
+     * the one taken is inferred, not measured (the PSP run had one free range). */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t hprobe3 = pp_alloc(1u, 0x100u, 0u);
+    const uint32_t ptop3 = pp_head(hprobe3) + 0x100u;
+    pp_release(hprobe3);
+    const uint32_t lprobe3 = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t q_lo = pp_head(lprobe3);
+    pp_release(lprobe3);
+    const uint32_t ya = ((q_lo + 0xffffu) & ~0xffffu) + 0x10000u, yb = ya + 0x10000u;
+    const uint32_t q = pp_alloc(0u, ya - q_lo, 0u);                  /* [q_lo, ya) */
+    const uint32_t m1 = pp_alloc(0u, 0x2000u, 0u);                   /* [ya, ya + 0x2000) */
+    const uint32_t jb = pp_alloc(0u, yb - (ya + 0x2000u), 0u);        /* [ya + 0x2000, yb) */
+    const uint32_t m2 = pp_alloc(0u, 0x2000u, 0u);                   /* [yb, yb + 0x2000) */
+    const uint32_t n3 = pp_alloc(0u, ptop3 - 0x800u - (yb + 0x2000u), 0u);
+    expect(hprobe3 < 0x80000000u && pp_head(q) == q_lo && pp_head(m1) == ya &&
+               pp_head(jb) == ya + 0x2000u && pp_head(m2) == yb && pp_head(n3) == yb + 0x2000u,
+           "partition-place: five Low blocks fill the partition to 0x800 under its top");
+    pp_release(m1); pp_release(m2);
+    const uint32_t h3 = pp_alloc(4u, 0x1000u, 0x10000u);
+    const uint32_t h3_head = pp_head(h3);
+    snprintf(msg, sizeof msg,
+             "partition-place pp-high-aligned-10000: HighAligned 0x1000 at alignment 0x10000 from a freed "
+             "block lies at (that block's top - 0x1000) rounded down to 0x10000 (head 0x%08x, want "
+             "0x%08x or 0x%08x)", h3_head, ya, yb);
+    expect(h3 < 0x80000000u && (h3_head == ya || h3_head == yb), msg);
+    snprintf(msg, sizeof msg,
+             "partition-place inferred, not measured: of two freed blocks that hold a HighAligned block, "
+             "the higher one is taken (head 0x%08x, want 0x%08x)", h3_head, yb);
+    expect(h3_head == yb, msg);
+    pp_release(h3); pp_release(n3); pp_release(jb); pp_release(q);
+
+    /* LowAligned with fragmented free memory: two freed Low blocks of 0x1000 bytes, each above a live
+     * Low block, both hold a LowAligned 0x1000 block. The lower one is taken: first fit in address
+     * order, as "the lowest free address rounded up" (pp-low-aligned-10000) reads with more than one
+     * free range. Inferred, not measured (the PSP run had one free range). */
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t f1 = pp_alloc(0u, 0x1000u, 0u), g1 = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t f2 = pp_alloc(0u, 0x1000u, 0u), g2 = pp_alloc(0u, 0x100u, 0u);
+    const uint32_t hf1 = pp_head(f1), hf2 = pp_head(f2);
+    expect(hf1 != 0u && g1 < 0x80000000u && hf2 == hf1 + 0x1100u && g2 < 0x80000000u,
+           "partition-place: two 0x1000 Low blocks lie apart, each followed by a 0x100 Low block");
+    pp_release(f1); pp_release(f2);
+    const uint32_t la2 = pp_alloc(3u, 0x1000u, 0x100u);
+    snprintf(msg, sizeof msg,
+             "partition-place inferred, not measured: of two freed blocks that hold LowAligned 0x1000, "
+             "the lower one is taken (first fit; head 0x%08x, want 0x%08x)", pp_head(la2), hf1);
+    expect(la2 < 0x80000000u && pp_head(la2) == hf1, msg);
+    pp_release(la2); pp_release(g2); pp_release(g1);
+
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
 }
 
 /* Audit 2026-11-17 (F-6f7cbaae, F-9331313c): with every partition block record live, a Low
@@ -61433,6 +63717,27 @@ static void test_psp_mutex(void) {
     expect(m_rec > 0 && mtx_get_info(m_rec, &info) && info.initCount == 5 &&
            info.currentCount == 5 && info.lockThread == (int32_t)cur->uid,
            "T05: recursive CreateMutex initCount=5 succeeds");
+
+    /* ---- Count: a PSP creates 1024 mutexes in a row (#3745) ----
+     * PSPAutotests tests/threads/mutex/create.expected at 2ed7c9c5, recorded on a PSP:
+     * "Create 1024: OK". No public reference gives a fixed mutex count, so any limit the table
+     * gains must admit these. */
+    {
+        static uint32_t many[1024];
+        const uint32_t name_addr = FIXTURE_LOW_RAM(0x00250000u);
+        fd_guest_copy(name_addr, "create", sizeof("create"));
+        int made = 0;
+        while (made < 1024) {
+            many[made] = mtx_create_raw(name_addr, 0u, 0);
+            if ((int32_t)many[made] <= 0) break;
+            made++;
+        }
+        expect(made == 1024, "Count: 1024 CreateMutex calls in a row all succeed, as on a PSP");
+        int deleted = 0;
+        while (made > 0)
+            if (mtx_delete(many[--made]) == 0u) deleted++;
+        expect(deleted == 1024, "Count: and all 1024 delete");
+    }
 
     /* ---- T06: Deletion error handling ---- */
     expect(mtx_delete(0) == 0x800201c3u, "T06: DeleteMutex 0 returns 0x800201c3");
@@ -65477,7 +67782,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0x089a0200u;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu); /* sceKernelStartModule */
-    expect(ret == 0, "gate off: sceKernelStartModule returns 0");
+    expect(ret == uid_off, "gate off: sceKernelStartModule returns the module UID");
     expect(s_synth_start_calls == 0, "gate off: module_start was NOT called");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
            "gate off: status pointer was not modified");
@@ -65534,7 +67839,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0x089a0200u;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu);
-    expect(ret == 0, "gate on: sceKernelStartModule returns 0 on success");
+    expect(ret == uid_on, "gate on: sceKernelStartModule returns the module UID on success");
     expect(s_synth_start_calls == 1, "gate on: module_start executed exactly once");
     expect(s_synth_start_a0 == 24u, "gate on: module_start received arglen in $a0");
     /* PSP-MODULE-START-001: module_start runs in a thread of its own named SceModmgrStart,
@@ -65580,8 +67885,9 @@ static void test_real_module_start_lifecycle(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
     ret = sr_syscall(&cpu, 0x2e0911aau);
-    expect(ret == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: unload still-running module returns SCE_ERROR_MODULE_ALREADY_LOADED");
+    expect(ret == 0x80020138u,
+           "gate on: unload of a started module returns NOT_REMOVABLE (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001's start-less cells; hardware-unmeasured with a module_start)");
 
     /* Stop the module */
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -65634,7 +67940,7 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[6] = 0;
     cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     ret = sr_syscall(&cpu, 0x50f0c1ecu);
-    expect(ret == 0, "gate on: start untranslated entry returns 0 (today's behaviour)");
+    expect(ret == uid_untrans, "gate on: start untranslated entry returns the module UID (today's behaviour)");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u,
            "gate on: untranslated entry does not write status pointer");
 
@@ -65667,7 +67973,7 @@ static void test_real_module_start_lifecycle(void) {
                  "sceKernelStartModule(uid=0x%x, path='untrans_c.prx', entry=0x089b0200) -> "
                  "unknown or untranslated entry; module_start not executed", uid_c);
         expect(capturing, "gate on: the untranslated-start log capture begins");
-        expect(uid_b != 0 && uid_c != 0 && ret_b == 0u && ret_c == 0u,
+        expect(uid_b != 0 && uid_c != 0 && ret_b == uid_b && ret_c == uid_c,
                "gate on: two more untranslated modules start without running module_start");
         expect(strstr(captured, line_b) != NULL && strstr(captured, line_c) != NULL,
                "gate on: each untranslated module_start names its module, not only the first");
@@ -65678,7 +67984,7 @@ static void test_real_module_start_lifecycle(void) {
     expect(uid_no_stop != 0, "registered module with untranslated module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_no_stop,
            "gate on: translated module_start still runs with an untranslated stop entry");
     expect(s_synth_start_calls == 2u,
            "gate on: translated module_start ran for the module with missing stop");
@@ -65690,8 +67996,9 @@ static void test_real_module_start_lifecycle(void) {
            "gate on: missing module_stop is not reported as executed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_no_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "gate on: a module that could not stop cannot be unloaded");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "gate on: a module that could not stop cannot be unloaded (NOT_REMOVABLE, inferred "
+           "from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     /* Clean up */
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -65717,16 +68024,26 @@ static void test_prx_stop_entry_boundaries(void) {
     expect(uid_without_stop != 0, "registered module with no module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_without_stop,
            "no-stop: translated module_start returns success");
     expect(s_synth_start_calls == 1u,
            "no-stop: translated module_start ran");
+    /* PSP-HLE-MODULE-NOSTART-001 measured this stop (0, no status write) for a module with no
+     * module_start either; this module has a module_start, so the answer here is inferred from
+     * that measurement and hardware-unmeasured.
+     * MUTANT: write a status on the no-entry stop -- the preset changes and the third check
+     * fails. */
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0,
-           "no-stop: undeclared module_stop succeeds without a guest call");
+           "no-stop: undeclared module_stop succeeds without a guest call (inferred from "
+           "PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
     expect(s_synth_stop_calls == 0u,
            "no-stop: module_stop is not called when no entry was declared");
+    expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xdeadbeefu,
+           "no-stop: a stop with no module_stop entry writes no status");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_without_stop;
     expect(sr_syscall(&cpu, 0x2e0911aau) == 0,
@@ -65738,7 +68055,7 @@ static void test_prx_stop_entry_boundaries(void) {
            "registered module with untranslated non-zero module_stop entry");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_untranslated_stop,
            "untranslated-stop: translated module_start returns success");
     expect(s_synth_start_calls == 2u,
            "untranslated-stop: translated module_start ran");
@@ -65750,8 +68067,9 @@ static void test_prx_stop_entry_boundaries(void) {
            "untranslated-stop: untranslated module_stop is not called");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_untranslated_stop;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_ALREADY_LOADED,
-           "untranslated-stop: module remains started after stop refusal");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0x80020138u,
+           "untranslated-stop: module remains started after stop refusal (NOT_REMOVABLE, "
+           "inferred from PSP-HLE-MODULE-NOSTART-001; hardware-unmeasured with a module_start)");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
     sr_test_guest_fn_reset();
@@ -65838,7 +68156,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  SYNTH_MOD_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the dispatch-suspended module starts");
     s_stopjoin_dispatch = 1;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0u;
@@ -65854,7 +68172,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  STOPJOIN_RELEASE_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the released-join module starts");
     s_stopjoin_dispatch = 0;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0u;
@@ -65873,7 +68191,7 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
                                                  STOPJOIN_NOTDORMANT_STOP);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_stopjoin_uid;
-    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(s_stopjoin_uid != 0u && sr_syscall(&cpu, 0x50f0c1ecu) == s_stopjoin_uid,
            "stop join: the NOT_DORMANT-status module starts");
     s_stopjoin_dispatch = 0;
     s_stopjoin_rc[0] = s_stopjoin_rc[1] = 0xFFFFFFFFu;
@@ -65993,7 +68311,7 @@ static void test_module_start_thread_join_boundaries(void) {
            "start join: StartModule with dispatch suspended is refused before module_start runs");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_startjoin_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0 && s_synth_start_calls == 1u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == 1u,
            "start join: the refused module is still loaded and starts once afterwards");
 
     s_startjoin_uid = sr_hle_test_register_module("startjoin_release.prx",
@@ -66015,7 +68333,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[0] == s_startjoin_uid &&
                s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED,
            "start join: a module_start that calls sceKernelExitThread ends its own thread, "
            "not the caller's");
@@ -66030,7 +68348,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0u &&
+               s_startjoin_rc[0] == s_startjoin_uid &&
                s_startjoin_rc[1] == SCE_KERNEL_ERROR_ALREADY_STARTED &&
                MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x77u,
            "start join: a module_start that calls sceKernelExitDeleteThread starts the module "
@@ -66045,7 +68363,7 @@ static void test_module_start_thread_join_boundaries(void) {
     cpu.r[4] = s_startjoin_uid;
     cpu.r[5] = 4u;
     cpu.r[6] = 0u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u &&
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == starts_before + 1u &&
                s_synth_start_a1 == 0u,
            "start join: a NULL argument block with a length starts module_start with no "
            "argument (uOFW)");
@@ -66072,7 +68390,7 @@ static void test_module_start_thread_join_boundaries(void) {
     starts_before = s_synth_start_calls;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = s_startjoin_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u && s_synth_start_calls == starts_before + 1u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == s_startjoin_uid && s_synth_start_calls == starts_before + 1u,
            "start join: the module the priority refused is still loaded and starts afterwards");
 
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -66278,7 +68596,7 @@ static void test_module_without_entry_runs_no_code(void) {
     uint32_t uid = sr_hle_test_register_module("disc0:/PSP_GAME/USRDIR/module/libfont.prx", 0u, 0u);
     expect(uid != 0u && sr_hle_test_set_fixed_module_image(uid, BASE, BASE + 0x8000u),
            "no-entry module: fixed-address record registered");
-    expect(libfont_start_call(&cpu, uid) == 0u,
+    expect(libfont_start_call(&cpu, uid) == uid,
            "a fixed-address module with no start routine starts");
     expect(s_synth_libfont_start_calls == starts_before &&
                sr_hle_test_libfont_startup_stops() == stops_before,
@@ -66355,10 +68673,10 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* ---- start both ---- */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: start module A returns 0");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_a, "lifecycle: start module A returns its UID");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_b;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: start module B returns 0");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_b, "lifecycle: start module B returns its UID");
     expect(s_lifecycle_start_calls == 2u, "lifecycle: both module_start entries ran");
 
     /* ---- call a dynamic export through a real importer ----
@@ -66578,7 +68896,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     s_lifecycle_export_calls_a1 = s_lifecycle_export_calls_a2 = 0;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a2;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "lifecycle: the reloaded module starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid_a2, "lifecycle: the reloaded module starts");
     expect(s_lifecycle_start_calls == 1u, "lifecycle: the reloaded module_start ran again");
     expect(sr_hle_test_started_export(LIFECYCLE_EXPORT_A) == LIFECYCLE_MOD_A_BASE + LIFECYCLE_PATCH_OFF_A_2,
            "lifecycle: the new export is the one authorized after reload");
@@ -66623,7 +68941,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
         CpuState ccpu;
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
-        if (sr_syscall(&ccpu, 0x50f0c1ecu) != 0) { cycles_ok = 0; break; }
+        if (sr_syscall(&ccpu, 0x50f0c1ecu) != cmod) { cycles_ok = 0; break; }
         memset(&ccpu, 0, sizeof(ccpu));
         ccpu.r[4] = cmod;
         if (sr_syscall(&ccpu, 0xd1ff982au) != 0) { cycles_ok = 0; break; }
@@ -66661,7 +68979,7 @@ static void test_late_prx_unload_reload_lifecycle(void) {
                               lifecycle_export_b_fn);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = self_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == self_uid,
            "self-stop: module_start marks the module started");
     s_lifecycle_stop_calls = 0u;
     s_lifecycle_stop_gp = 0u;
@@ -66745,7 +69063,9 @@ static void test_self_stop_unload_measured_forms(void) {
         sr_test_register_guest_fn(export_pc, lifecycle_export_b_fn);
         CpuState cpu = {0};
         cpu.r[4] = uid;
-        expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "self-stop: fresh module starts");
+        /* PSP-HLE-SELFSTOP-001 recorded the start's return (out1) equal to the UID the load
+         * returned (out0) in every form. MUTANT: return 0 from the module_start path. */
+        expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid, "self-stop: fresh module starts and answers its UID");
         cpu.r[4] = entry;
         expect(sr_syscall(&cpu, address_nid) == uid && sr_hle_test_module_count() == 1u &&
                    sr_hle_test_image_count() == 1u && sr_hle_resolve_late_import(LIFECYCLE_EXPORT_B) == export_pc,
@@ -66818,7 +69138,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid,
            "host-skip: policy-skipped StartModule returns success");
     expect(s_lifecycle_start_calls == 0u,
            "host-skip: policy-skipped module_start does not run");
@@ -66844,7 +69164,7 @@ static void test_host_skipped_start_stop_unload_reload(void) {
     hle_test_setenv("SR_REAL_MODULE_START", "1");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid,
            "host-skip: reloaded PRX starts with guest module_start enabled");
     expect(s_lifecycle_start_calls == 1u,
            "host-skip: reloaded module_start runs exactly once");
@@ -66901,7 +69221,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "duplicate-base: the owner starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == owner, "duplicate-base: the owner starts");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = owner;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the owner stops");
@@ -66919,7 +69239,7 @@ static void test_late_prx_duplicate_base_last_reference(void) {
     /* The last reference retires it. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0, "duplicate-base: the survivor starts");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == survivor, "duplicate-base: the survivor starts");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = survivor;
     expect(sr_syscall(&cpu, 0xd1ff982au) == 0, "duplicate-base: the survivor stops");
@@ -68489,7 +70809,7 @@ static void late_obj_guest_runner(CpuState *s) {
     SrThreadInfo thread_info;
 
     expect(late_obj_guest_call(s, LATE_OBJ_START_NID, s_late_obj_module_uid,
-                               0u, 0u, 0u, 0u, 0u) == 0u,
+                               0u, 0u, 0u, 0u, 0u) == s_late_obj_module_uid,
            "late-objects: the module starts in the scheduled guest");
 
     s_late_obj_sema = wsv_create(0u, 1u);
@@ -68786,7 +71106,7 @@ static void gplayer_runner(CpuState *s) {
         expect(sr_hle_test_started_export(GPLAYER_CREATE_NID) == 0u &&
                    sr_hle_test_started_export(GPLAYER_DELETE_NID) == 0u,
                "guest player: before StartModule neither export is linked");
-        expect(late_obj_guest_call(s, GPLAYER_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == 0u &&
+        expect(late_obj_guest_call(s, GPLAYER_START_NID, uid, 0u, 0u, 0u, 0u, 0u) == uid &&
                    sr_hle_test_started_export(GPLAYER_CREATE_NID) ==
                        GPLAYER_BASE + GPLAYER_CREATE_OFF &&
                    sr_hle_test_started_export(GPLAYER_DELETE_NID) ==
@@ -69933,7 +72253,7 @@ static void test_flight_recorder_trace(void) {
     module_uid = sr_hle_test_register_module("recorder.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "recorder fixture emits an HLE module start");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "recorder fixture emits an HLE module start");
 
     s_cur = -1;
     expect(pick_next() >= 0, "recorder fixture emits a second scheduler pick");
@@ -69941,7 +72261,7 @@ static void test_flight_recorder_trace(void) {
     second_module_uid = sr_hle_test_register_module("recorder_second.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = second_module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "recorder fixture emits a second HLE module start");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == second_module_uid, "recorder fixture emits a second HLE module start");
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x1234u, 0x5678u, 0u);
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x1235u, 0x5679u, 0u);
 
@@ -69959,7 +72279,7 @@ static void test_flight_recorder_trace(void) {
            "recorder retains the scheduler event at the truncation boundary");
     expect(sr_flight_event_at(1, &flight_event) != 0 && flight_event.event_class == SR_FLIGHT_CLASS_HLE,
            "recorder retains the HLE event after the scheduler event");
-    expect(flight_event.has_return != 0u && flight_event.return_value == 0u &&
+    expect(flight_event.has_return != 0u && flight_event.return_value == second_module_uid &&
                flight_event.arguments[0] == second_module_uid,
            "recorder attaches HLE arguments and return value to the import event");
     expect(sr_flight_event_at(2, &flight_event) != 0 && flight_event.event_class == SR_FLIGHT_CLASS_PRX,
@@ -69974,8 +72294,13 @@ static void test_flight_recorder_trace(void) {
     bundle[bundle_size] = '\0';
     expect(bundle_size > 0u && strstr(bundle, "\"schema_version\": 7") != NULL,
            "recorder writes a schema-versioned JSON bundle");
-    expect(strstr(bundle, "\"arguments\": [") != NULL && strstr(bundle, "\"return_value\": 0") != NULL,
-           "recorder JSON contains HLE arguments and the returned value");
+    {
+        /* The import is the second module's start, which answers with that module's UID. */
+        char returned[48];
+        snprintf(returned, sizeof(returned), "\"return_value\": %u", second_module_uid);
+        expect(strstr(bundle, "\"arguments\": [") != NULL && strstr(bundle, returned) != NULL,
+               "recorder JSON contains HLE arguments and the returned value");
+    }
     expect(strstr(bundle, "\"dropped\": 3") != NULL && strstr(bundle, "\"terminal\"") != NULL,
            "recorder JSON records truncation and terminal reason");
     expect(strstr(bundle, "\"guest") == NULL && strstr(bundle, "\"path") == NULL,
@@ -70014,7 +72339,7 @@ static void test_flight_recorder_trace(void) {
     module_uid = sr_hle_test_register_module("filter.prx", 0u, 0u);
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "filtered recorder fixture still records HLE and PRX");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "filtered recorder fixture still records HLE and PRX");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.recorded == 2u && sr_flight_event_count() == 2,
            "recorder class filter excludes scheduler events");
@@ -70076,7 +72401,7 @@ static void test_flight_recorder_trigger_modes(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
     cpu.pc = 0x08804000u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "trigger: an import at another pc runs");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "trigger: an import at another pc runs");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.trigger_count == 0u && snapshot.trigger_mode == SR_FLIGHT_TRIGGER_PC &&
                snapshot.trigger_match_sequence == 0u,
@@ -70084,7 +72409,7 @@ static void test_flight_recorder_trigger_modes(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = module_uid;
     cpu.pc = 0x08804010u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == 0u, "trigger: the import at the armed pc still runs");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == module_uid, "trigger: the import at the armed pc still runs");
     sr_flight_snapshot(&snapshot);
     expect(snapshot.trigger_count == 1u && snapshot.terminal_reason == SR_FLIGHT_TERMINAL_TRIGGER &&
                snapshot.terminal_arg == 0x08804010u &&
@@ -70104,9 +72429,12 @@ static void test_flight_recorder_trigger_modes(void) {
     bundle_size = bundle_file ? fread(bundle, 1u, sizeof(bundle) - 1u, bundle_file) : 0u;
     if (bundle_file) fclose(bundle_file);
     bundle[bundle_size] = '\0';
+    char trigger_returned[48];
+    /* The frozen import is the module's start, which answers with the module's UID. */
+    snprintf(trigger_returned, sizeof(trigger_returned), "\"return_value\": %u}", module_uid);
     expect(bundle_size > 0u && strstr(bundle, "\"reason\": \"trigger\"") != NULL &&
                strstr(bundle, "\"mode\": \"pc\", \"pc\": 142622736") != NULL &&
-               strstr(bundle, "\"return_value\": 0}") != NULL,
+               strstr(bundle, trigger_returned) != NULL,
            "trigger: the pc bundle names its policy, its trigger terminal and the return value");
     remove(output);
     sr_flight_test_disable();
@@ -74109,6 +76437,97 @@ static void test_aot_return_boundary_nonlocal_return(void) {
     sr_aot_return_boundaries_reset();
 }
 
+/* A computed TAIL transfer onto a live call's resume PC (sr_aot_return_boundary_capture_tail_return):
+ * the return of that call only with $sp exactly its entry $sp, only for the innermost call with
+ * that resume PC, and never past a dispatch-owned call. Anything else is ordinary control flow:
+ * nothing is latched and the transfer is dispatched. */
+static void test_aot_return_boundary_tail_return(void) {
+    enum {
+        OUTER_CALL = 0x08a00010u, OUTER_RESUME = 0x08a00018u,
+        MIDDLE_CALL = 0x08a00110u, MIDDLE_RESUME = 0x08a00118u,
+        INNER_CALL = 0x08a00210u, INNER_RESUME = 0x08a00218u,
+        OUTER_SP = 0x09f00000u, MIDDLE_SP = 0x09effff0u, INNER_SP = 0x09efffc0u,
+    };
+    CpuState cpu = {0};
+
+    /* The switch back: $sp at the outer call's entry $sp. The middle call is abandoned and the
+     * outer call continues on the $sp the guest set. */
+    sr_aot_return_boundaries_reset();
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 1,
+           "AOT tail return: a jump to a live call's resume PC at its entry $sp is its return");
+    int middle = sr_aot_return_boundary_end(&cpu);
+    int outer = sr_aot_return_boundary_end(&cpu);
+    expect(middle == 1 && outer == 0 && cpu.flow_kind == SR_FLOW_NONE && cpu.r[29] == OUTER_SP,
+           "AOT tail return: the frames between are abandoned and the call continues");
+
+    /* A callee's frame still below the call's entry $sp: a jump table reaching the word after
+     * a recursive call, not a return. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: a jump there with a callee's frame below is not a return");
+    /* Nor from another stack above the call's entry $sp. */
+    cpu.r[29] = OUTER_SP + 0x100u;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: a jump there from above the call's entry $sp is not a return");
+
+    /* A dispatch-owned call between: its caller runs its own continuation, so no return
+     * crosses it. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, MIDDLE_RESUME, MIDDLE_CALL, 1u);
+    sr_aot_return_boundary_top->dispatch_owned = 1u;
+    cpu.r[29] = INNER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, INNER_RESUME, INNER_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: never crosses a dispatch-owned call");
+    /* The dispatch-owned call's own resume PC at its entry $sp is still its return. */
+    cpu.r[29] = MIDDLE_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, MIDDLE_RESUME) == 1,
+           "AOT tail return: a dispatch-owned call's own resume PC is its return");
+
+    /* Two live calls with one resume PC (one shared switch site): the inner one is the call the
+     * unwind resumes, so only its entry $sp makes the jump its return. */
+    sr_aot_return_boundaries_reset();
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[29] = OUTER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = MIDDLE_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, OUTER_RESUME, OUTER_CALL, 1u);
+    cpu.r[29] = INNER_SP;
+    (void)sr_aot_return_boundary_begin(&cpu, INNER_RESUME, INNER_CALL, 1u);
+    cpu.r[29] = OUTER_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 0 &&
+               sr_aot_return_boundary_top->observed_target == 0u,
+           "AOT tail return: an outer call with the same resume PC is not the one returned to");
+    cpu.r[29] = MIDDLE_SP;
+    expect(sr_aot_return_boundary_capture_tail_return(&cpu, OUTER_RESUME) == 1,
+           "AOT tail return: the innermost call with the resume PC, at its entry $sp, returns");
+    int inner = sr_aot_return_boundary_end(&cpu);
+    int shared = sr_aot_return_boundary_end(&cpu);
+    expect(inner == 1 && shared == 0 && cpu.r[29] == MIDDLE_SP &&
+               sr_aot_return_boundary_top != NULL &&
+               sr_aot_return_boundary_top->call_sp == OUTER_SP,
+           "AOT tail return: the unwind resumes that same call on the $sp the guest set");
+    sr_aot_return_boundaries_reset();
+}
+
 static void test_aot_return_boundary_thread_isolation(void) {
     reset_fixture();
     sr_hle_init();
@@ -74183,6 +76602,7 @@ static void test_aot_return_boundary_thread_isolation(void) {
     sr_test_guest_fn_reset();
     test_aot_return_boundary_callback_and_interrupt_scopes();
     test_aot_return_boundary_nonlocal_return();
+    test_aot_return_boundary_tail_return();
 }
 
 /* ---- a parked thread is one sr_yield has switched out (#2172) ---------------------------
@@ -77192,6 +79612,75 @@ static int run_texdump_stop_child(const char *arg) {
         }
         fflush(stderr);
         return 0;   /* the run goes on: no stop ended it */
+    } else if (strcmp(route, "osk-unavailable") == 0 || strcmp(route, "osk-notice") == 0) {
+        /* #306: a host that can show no keyboard (osk-unavailable: nobody at a window;
+         * osk-notice: a person at a window that draws the message dialog). Two keyboards of two
+         * fields each run their whole lifecycle through the production NIDs, with the scheduler
+         * on; each reports what the guest saw. A stop ends the child before any report. */
+        const int window = strcmp(route, "osk-notice") == 0;
+        char events[MAX_PATH];
+        if (snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", colon + 1, route) >=
+            (int)sizeof(events))
+            return 96;
+        hle_test_setenv("SR_BOOT_EVENT_FILE", events);
+        osk_env("SR_OSK_SCRIPT", NULL);
+        osk_env("SR_OSK_TEXT", NULL);
+        sr_hle_test_osk_slot_reset();
+        osk_person_reset();
+        s_osk_host_unavailable = 1;
+        s_test_dialog_host = window;
+        const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+        for (int k = 0; k < 2; k++) {
+            CpuState cpu;
+            char seq[64] = "";
+            size_t len = 0u;
+            uint32_t status = 0xffffffffu, last = 0xffffffffu;
+            int visible = 0, notice = 0;
+            osk_guest_build(2, 16u, 0u);
+            for (int f = 0; f < 2; f++)                    /* past the initial text: a sentinel */
+                for (uint32_t u = 4u; u < 16u; u++) MEM_W16(osk_out_addr(f) + u * 2u, 0x5a5au);
+            MEM_W32(OSK_PARAM_ADDR + 0x1cu, 0xdeadbeefu);
+            s_osk_unavailable_polls = 0;
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = OSK_PARAM_ADDR;
+            if (sr_syscall(&cpu, NID_OSK_INIT) != 0u) return 95;
+            for (int frame = 0; frame < 400 && status != 3u; frame++) {
+                if (window && visible == 150) {              /* the person closes the notice */
+                    s_osk_test_pulse = NK_PSP_BTN_CROSS_BIT;
+                    sr_ctrl_sample();
+                }
+                status = osk_poll(&cpu);
+                if (status == 2u) visible++;
+                if (sr_msgdialog_overlay_active() && view->len > 0 && view->text[0] == 'T') notice = 1;
+                if (status != last && len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, "%s%u", len ? "," : "",
+                                            (unsigned)status);
+                last = status;
+            }
+            memset(&cpu, 0, sizeof(cpu));
+            const uint32_t down = sr_syscall(&cpu, NID_OSK_SHUTDOWN);
+            for (int frame = 0; frame < 2; frame++) {
+                status = osk_poll(&cpu);
+                if (len + 4u < sizeof(seq))
+                    len += (size_t)snprintf(seq + len, sizeof(seq) - len, ",%u", (unsigned)status);
+            }
+            static const uint16_t old[] = { 'o', 'l', 'd' };
+            fprintf(stderr,
+                    "OSK_ROUTE keyboard=%d statuses=%s shutdown=0x%08x visible_polls=%s "
+                    "fields=%u,%u common=0x%08x out=%s,%s tail=%04x,%04x host_polls=%d notice=%d\n",
+                    k, seq, (unsigned)down,
+                    window ? (visible > 150 ? "held" : "short") : (visible == 1 ? "1" : "many"),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x2cu),
+                    (unsigned)MEM_R32(OSK_FIELDS_ADDR + 0x34u + 0x2cu),
+                    (unsigned)MEM_R32(OSK_PARAM_ADDR + 0x1cu),
+                    osk_guest_out_is(0, old, 3) ? "old" : "other",
+                    osk_guest_out_is(1, old, 3) ? "old" : "other",
+                    (unsigned)MEM_R16(osk_out_addr(0) + 8u), (unsigned)MEM_R16(osk_out_addr(1) + 8u),
+                    s_osk_unavailable_polls, notice);
+        }
+        s_test_dialog_host = 0;
+        fflush(stderr);
+        return 0;
     } else if (strcmp(route, "regfull") == 0) {
         /* Synthetic NIDs no table uses, past HLE_CAP: each one the registry cannot hold is
          * named as it is refused (audit 2026-11-17, F-dc2bea8c). Not a stop: returns 0. */
@@ -77527,6 +80016,57 @@ static void test_gamedata_install_notice_in_window(void) {
     sr_hle_test_osk_slot_reset();
 }
 
+/* #306 (a regression against v0.0.3): on a host that can show no on-screen keyboard (Linux or
+ * macOS without the SDL3 keyboard), the keyboard used to stop the run (status 7). It now declines
+ * each field as a person's cancel does and the run goes on: the guest sees the normal status
+ * sequence, each field CANCELLED (1) with its own initial text and nothing written past it, the
+ * common result 0, and no text it did not have. Every declined field is named on stderr; a person
+ * at a window that draws the message dialog is told, and the keyboard waits for them. */
+static void test_osk_host_unavailable_declines(const char *self, const char *route) {
+    static char text[65536];
+    char root[MAX_PATH], events[MAX_PATH], logged[1024];
+    const int window = strcmp(route, "osk-notice") == 0;
+    if (!hle_scratch_root(root, sizeof(root)) ||
+        snprintf(events, sizeof(events), "%s/texdump_stop_%s.events", root, route) >=
+            (int)sizeof(events)) {
+        expect(0, "OSK host unavailable: the selftest knows its scratch root");
+        return;
+    }
+    remove(events);
+    const int status = run_end_child(self, root, route, text, sizeof(text));
+    logged[0] = '\0';
+    (void)run_end_read_file(events, logged, sizeof(logged));
+    expect(status == 0 && strstr(text, "OSK_HOST_UNAVAILABLE stopped the run") == NULL,
+           window ? "a keyboard the host cannot show, with a person at the window, does not stop "
+                    "the run"
+                  : "a keyboard the host cannot show does not stop the run (v0.0.3 went on)");
+    char want[512];
+    for (int k = 0; k < 2; k++) {
+        snprintf(want, sizeof(want),
+                 "OSK_ROUTE keyboard=%d statuses=1,2,3,4,0 shutdown=0x00000000 visible_polls=%s "
+                 "fields=1,1 common=0x00000000 out=old,old tail=5a5a,5a5a host_polls=2 notice=%d",
+                 k, window ? "held" : "1", window);
+        expect(strstr(text, want) != NULL,
+               window ? "with a person at the window the keyboard stays VISIBLE under the notice "
+                        "until they close it, then QUIT, FINISHED and NONE; each field CANCELLED "
+                        "with its initial text and nothing past it, the common result 0"
+                      : "the declined keyboard goes VISIBLE, QUIT on that poll, then FINISHED and "
+                        "NONE after ShutdownStart; each field CANCELLED (1, never CHANGED) with "
+                        "its initial text and nothing past it, the common result 0");
+    }
+    expect(count_occurrences(text, "OSK_HOST_UNAVAILABLE: sceUtilityOskGetStatus could not open a "
+                                   "live on-screen keyboard on this host; field ") == 4,
+           "every declined field is named on stderr (two fields, two keyboards)");
+    expect(count_occurrences(text, window ? "OSK_HOST_UNAVAILABLE: the window tells the person"
+                                          : "OSK_HOST_UNAVAILABLE: nobody at the window to tell, "
+                                            "no notice shown") == 2,
+           window ? "the window tells the person once per keyboard"
+                  : "with nobody at the window no notice is shown, and the log says so");
+    expect(strstr(logged, "phase=stop") == NULL,
+           "no stop event is written for a declined keyboard");
+    remove(events);
+}
+
 static void test_texdump_finished_by_run_stops(const char *self) {
     static const struct { const char *route, *line; int status; const char *csv; } stops[] = {
         { "nid", "HLE: unimplemented nid 0x0badd00d", 7, NULL },
@@ -77663,6 +80203,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--display-static-scanout") == 0) {
         test_display_static_scanout();
+        test_display_static_scanout_clean_batch();
+        test_display_static_scanout_host_hook();
+        test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
@@ -77679,7 +80222,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
     if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
-        const int result = test_dialog_renderer(argv[2]);
+        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+                                                          : test_dialog_renderer(argv[2]);
         free(g_mem_base);
         return result;
     }
@@ -77978,6 +80522,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_blocking_sync_waits_for_stalled_list();
     test_ge_list_stops_for_a_stronger_thread();
     test_savedata_thread_ended_inside_a_parked_save();
+    test_saves_claims_record();
     test_savedata_list_choice_parked_save_and_a_second_thread();
     test_umd_read_parks_its_thread_for_the_drives_time();
     test_ge_sync_ids_match_psp();
@@ -77985,6 +80530,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
     test_ge_signal_jump_call_ret();
+    test_ge_signal_handler_dispatch();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();
@@ -78021,6 +80567,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msg_dialog_abort_without_update();
     test_io_devctl_memory_stick();
     test_memstick_capacity_is_fixed_under_the_deterministic_clock();
+    test_memstick_card_limits_writes();
+    test_memstick_card_admission_edges();
     test_savedata_getsize_free_space();
     test_savedata_list_selection();
     test_savedata_list_in_window();
@@ -78030,6 +80578,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_empty_stick_and_broken_saves();
+    test_savedata_save_respects_the_card();
     test_savedata_commit_faults();
     test_savedata_nested_outputs();
     test_savedata_directory_read_error();
@@ -78110,6 +80659,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
     test_ge_unset_callback_refuses_out_of_range_ids();
+    test_ge_set_callback_full_table_refuses();
     test_hle_hot_log_switches_are_cached();
     test_ge_consumed_list_ignores_late_stall_address();
     test_ge_stall_alias_across_call_return();
@@ -78129,6 +80679,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_reads_vram_under_the_status_word();
     test_ge_texture_decode_notes_the_capture();
     test_dcache_maintenance_notifies_renderer();
+    test_inline_dcache_op_notifies_renderer();
     test_dcache_writeback_all_cached_store_reaches_the_uncached_alias();
     test_icache_maintenance_returns_zero_for_every_range();
     test_exit_game_ignores_argument_registers(argc > 0 ? argv[0] : NULL);
@@ -78166,6 +80717,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_fifo_whatever_the_inherited_clock_phase();
     test_display_framebuf_latch();
     test_display_static_scanout();
+    test_display_static_scanout_clean_batch();
+    test_display_static_scanout_host_hook();
+    test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
     test_display_narrow_stride_span();
     test_display_get_mode_span();
@@ -78270,6 +80824,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_hle_liveness_queue_full_empty();
     test_cancel_release_wake_results();
     test_terminate_from_interrupt_handler();
+    test_terminate_from_interrupt_logs_first_error();
+    test_terminate_interrupted_thread_from_its_handler();
+    test_terminate_delete_waiter_from_interrupt_leaves_nothing();
     test_sema_timed_wait_writes_time_left();
     test_lwmutex_waiter_order();
     test_lwmutex_delete_schedules_released_waiter(18); /* stronger */
@@ -78302,6 +80859,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_error_paths();
     test_mp3_low_level();
     test_at3_synthetic_decode_bookkeeping();
+    test_atrac_mono_track_decodes_stereo();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();
@@ -78326,6 +80884,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fbdump_exits_after_a_nextframe_flip(argc > 0 ? argv[0] : NULL);
     test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata");
     test_gamedata_install_declines_and_run_goes_on(argc > 0 ? argv[0] : NULL, "gamedata-update");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-unavailable");
+    test_osk_host_unavailable_declines(argc > 0 ? argv[0] : NULL, "osk-notice");
     test_td24d_hle_batch();
     test_impose_language_mode_pair();
     test_sas_core_mix_preserves_caller_pcm();
@@ -78407,6 +80967,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vpl_abandoned_reservation_serves_next_waiter();
     test_pool_uids_come_from_the_shared_pool();
     test_partition_alloc_size_zero_refused();
+    test_psp_measured_partition_place_20261208();
+    test_partition_place_inferred_rules();
     test_partition_low_refused_when_block_records_full();
     test_partition_low_from_unaligned_free_block_is_aligned();
     test_partition_alloc_guard_off_still_refuses();
@@ -78598,7 +81160,8 @@ int sr_vfpu_interp(CpuState *s, uint32_t op) {
     return SR_VFPU_OTHER;
 }
 
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    (void)checked;
     fprintf(stderr, "hle_thread_selftest: the AOT boundary variant has no interpreted "
                     "linked call (target 0x%08x, resume 0x%08x)\n", target, resume_pc);
     s->flow_kind = SR_FLOW_FATAL;
@@ -78611,7 +81174,8 @@ int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
  * so those two entries only have to exist: GNU ld's --gc-sections drops the reference, but
  * lld resolves every symbol first and refused the link (#317). Each ends the process by name
  * if it is ever reached: a caller that does not check the flow could not let it go on. */
-int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc) {
+int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int checked) {
+    (void)checked;
     fprintf(stderr, "hle_thread_selftest: this harness has no interpreted linked call "
                     "(target 0x%08x, resume 0x%08x)\n", target, resume_pc);
     (void)s;

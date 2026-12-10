@@ -8,19 +8,23 @@ import atexit
 from contextlib import contextmanager, nullcontext
 import os
 import hashlib
+import hmac
 import itertools
 import json
 import math
 from pathlib import Path
+import queue
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 from urllib.parse import parse_qs, quote, urlsplit
 import zipfile
 import zlib
@@ -780,16 +784,26 @@ def compute_effective_timeout(
       - WAIT_PACKAGE_FAILURE=<disc>,<failures>,<timeout_ms>: waits until that title's
         package worker failed to start <failures> times; the run fails when timeout_ms
         passes first.
+      - WAIT_OUTDATED_SCAN=<timeout_ms>: waits until the scan for games an older Nakagawa
+        built has been applied; the run fails, naming how far the scan got, when timeout_ms
+        passes first.
 
     When explicit_timeout is None, sums all wait event bounds and adds
     TIMEOUT_BUFFER_SECONDS over DEFAULT_BASE_TIMEOUT_SECONDS to ensure slow
     or heavily loaded test runners do not trigger premature TimeoutExpired.
+    run_scripted_player applies the result to each step of the script, not to the
+    whole run.
     """
     if explicit_timeout is not None:
         return explicit_timeout
     effective = DEFAULT_BASE_TIMEOUT_SECONDS
     for ev in event_script:
         if ev.startswith("WAIT_MS="):
+            try:
+                effective += int(ev.split("=", 1)[1]) / 1000.0
+            except ValueError:
+                pass
+        elif ev.startswith("WAIT_OUTDATED_SCAN="):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -806,6 +820,283 @@ def compute_effective_timeout(
             except ValueError:
                 pass
     return effective + TIMEOUT_BUFFER_SECONDS
+
+
+# A frame record's count of the script's steps taken (player_ui_test_report_frame).
+SCRIPT_STEP_RE = re.compile(r"^\[PLAYER_UI_TEST\] frame=\S+ .*\bscript_step=(\d+)")
+
+
+class PlayerScriptStalled(subprocess.TimeoutExpired):
+    """The player took no new step of its script for `timeout` seconds: a hang, which a
+    slow runner is not."""
+
+    def __init__(self, cmd: Sequence[str], timeout: float, output: str, stderr: str,
+                 step: int | None) -> None:
+        super().__init__(list(cmd), timeout, output=output, stderr=stderr)
+        self.step = step
+
+    def __str__(self) -> str:
+        where = ("before its first frame" if self.step is None
+                 else f"after script step {self.step}")
+        return (f"the player made no progress for {self.timeout:.1f} s {where}: "
+                f"{self.cmd!r}")
+
+
+class PlayerOutputHeldOpen(PlayerScriptStalled):
+    """The player ended, but its output stayed open `drain_timeout` seconds later: a process
+    it started still holds the pipe, so the run cannot be read to its end."""
+
+    def __init__(self, cmd: Sequence[str], drain_timeout: float, output: str, stderr: str,
+                 step: int | None, streams: Sequence[str]) -> None:
+        super().__init__(cmd, drain_timeout, output, stderr, step)
+        self.streams = tuple(streams)
+
+    def __str__(self) -> str:
+        return (f"the player's {' and '.join(self.streams)} stayed open {self.timeout:.1f} s "
+                f"after it ended (a process it started still holds it): {self.cmd!r}")
+
+
+def run_scripted_player(
+    args: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    stall_timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    drain_timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    """Runs the player to its end, stopping it only when its script stops advancing.
+
+    The bound is on each step, not on the whole run (#3735). Every frame record says how
+    many steps of its script the player has taken (script_step); the run is stopped when
+    stall_timeout seconds pass without a new one, or without the player exiting once its
+    output ends. A slow runner draws each frame later, but takes each step all the same, so
+    it is never stopped for its pace; a script held on one step, or a run that never ends
+    after its last step, is stopped as a whole-run limit stopped it, with
+    PlayerScriptStalled carrying the output so far. `clock` is read once at the start,
+    before each wait, at each new step and when the output ends.
+
+    Once the player has ended, its output is read to its end within drain_timeout seconds
+    of the real clock. A process the player started can keep a pipe open after the player
+    exits; then the run stops with PlayerOutputHeldOpen (or, on a stall, the
+    PlayerScriptStalled already due) and the output read so far, leaving that reader to
+    end and close its pipe when the holder lets go. Bytes
+    the text encoding cannot decode are kept as backslash escapes rather than ending a
+    reader."""
+    command = list(args)
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, errors="backslashreplace")
+    lines: queue.Queue[str | None] = queue.Queue()
+    stderr_parts: list[str] = []
+
+    # Each reader closes its own pipe at its end, so a pipe held open is closed by its
+    # reader once the holder lets go, and no other thread waits on it.
+    def read_stdout() -> None:
+        assert process.stdout is not None
+        with process.stdout:
+            for line in process.stdout:
+                lines.put(line)
+        lines.put(None)
+
+    def read_stderr() -> None:
+        # By line, so what was written is kept even if the pipe never ends.
+        assert process.stderr is not None
+        with process.stderr:
+            for line in process.stderr:
+                stderr_parts.append(line)
+
+    readers = {"stdout": threading.Thread(target=read_stdout, daemon=True),
+               "stderr": threading.Thread(target=read_stderr, daemon=True)}
+    for reader in readers.values():
+        reader.start()
+    stdout_parts: list[str] = []
+
+    def collected() -> tuple[str, str, list[str]]:
+        """The output read by now, and the streams still held open past drain_timeout."""
+        deadline = time.monotonic() + drain_timeout
+        for reader in readers.values():
+            reader.join(max(0.0, deadline - time.monotonic()))
+        held = [name for name, reader in readers.items() if reader.is_alive()]
+        while True:
+            try:
+                line = lines.get_nowait()
+            except queue.Empty:
+                break
+            if line is not None:
+                stdout_parts.append(line)
+        return "".join(stdout_parts), "".join(stderr_parts), held
+
+    step: int | None = None
+    progressed = clock()
+    output_ended = False
+    try:
+        while True:
+            remaining = progressed + stall_timeout - clock()
+            if remaining <= 0:
+                break
+            if output_ended:
+                try:
+                    process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    continue
+                stdout, stderr, held = collected()
+                if held:
+                    raise PlayerOutputHeldOpen(command, drain_timeout, stdout, stderr, step, held)
+                return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            try:
+                line = lines.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if line is None:
+                # The end of the output is the last step: the player then has the
+                # same time to exit.
+                output_ended = True
+                progressed = clock()
+                continue
+            stdout_parts.append(line)
+            match = SCRIPT_STEP_RE.match(line)
+            if match and int(match.group(1)) != step:
+                step = int(match.group(1))
+                progressed = clock()
+    except PlayerOutputHeldOpen:
+        raise
+    except BaseException:
+        process.kill()
+        process.wait()
+        collected()
+        raise
+    process.kill()
+    process.wait()
+    stdout, stderr, _ = collected()
+    raise PlayerScriptStalled(command, stall_timeout, stdout, stderr, step)
+
+
+class PlayerRunGuardTests(unittest.TestCase):
+    """run_scripted_player on a stand-in player (this Python, printing frame records), with
+    no SDL: what it lets finish and what it stops, whatever the runner's pace (#3735)."""
+
+    @staticmethod
+    def stand_in(body: str) -> list[str]:
+        return [sys.executable, "-c", body]
+
+    @staticmethod
+    def frames(steps: Sequence[int]) -> str:
+        records = "".join(f"[PLAYER_UI_TEST] frame={number} ticks_ms={number} view=library "
+                          f"script_step={step}\n" for number, step in enumerate(steps))
+        return f"import sys; sys.stdout.write({records!r}); sys.stdout.flush()"
+
+    @staticmethod
+    def stepped_clock() -> Callable[[], float]:
+        """Each reading is 100 s after the one before: a runner far slower than any limit."""
+        readings = itertools.count(start=100.0, step=100.0)
+        return lambda: next(readings)
+
+    def test_a_slow_run_that_keeps_taking_steps_finishes(self) -> None:
+        """Ten steps, each 200 s of this clock after the one before, against a 150 s
+        limit: 2000 s in all, over thirteen times the limit, and the run is not stopped.
+        Failing-before: subprocess.run's one limit for the whole run stopped it."""
+        body = (self.frames(range(10)) +
+                "; sys.stderr.write('stderr kept'); sys.exit(3)")
+        completed = run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                        stall_timeout=150.0, clock=self.stepped_clock())
+        self.assertEqual(completed.returncode, 3, "the player's own exit code")
+        self.assertEqual([frame["script_step"] for frame in parse_frames(completed.stdout)],
+                         [str(step) for step in range(10)])
+        self.assertEqual(completed.stderr, "stderr kept")
+
+    def test_frames_without_a_new_step_are_a_stall(self) -> None:
+        """A player that keeps drawing frames on one step (a background job that never
+        ends after the script's last step) is stopped, naming that step. It is stopped by
+        this clock while the repeated frames arrive, not after a real wait: a guard that
+        took every frame for progress would wait out the last frame's limit in real time."""
+        body = self.frames((0, 1, 1, 1, 1)) + "; import threading; threading.Event().wait()"
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                stall_timeout=150.0, clock=self.stepped_clock())
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("after script step 1", str(raised.exception))
+        output = raised.exception.output
+        assert isinstance(output, str)
+        self.assertIn("script_step=1", output, "the output so far is kept")
+
+    def test_a_silent_player_is_stopped(self) -> None:
+        """No frame at all: the limit runs from the start, on the real clock."""
+        body = "import threading; threading.Event().wait()"
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=1.0)
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+        self.assertIsNone(raised.exception.step)
+        self.assertIn("before its first frame", str(raised.exception))
+
+    def holder(self, stream: str) -> str:
+        """Stand-in code that starts a process holding `stream` open for 30 s and records
+        its pid, which this test then stops."""
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        pid_file = folder / "holder.pid"
+
+        def stop_holder() -> None:
+            if pid_file.is_file():
+                try:
+                    # SIGTERM; on Windows, os.kill terminates the process with it.
+                    os.kill(int(pid_file.read_text(encoding="ascii")), signal.SIGTERM)
+                except OSError:
+                    pass
+        self.addCleanup(stop_holder)
+        held = {"stdout": "stdout=sys.stdout, stderr=subprocess.DEVNULL",
+                "stderr": "stdout=subprocess.DEVNULL, stderr=sys.stderr"}[stream]
+        return ("; import subprocess; holder = subprocess.Popen([sys.executable, '-c', "
+                "'import time; time.sleep(30)'], stdin=subprocess.DEVNULL, " + held + "); "
+                f"open({str(pid_file)!r}, 'w').write(str(holder.pid))")
+
+    def test_a_process_holding_stderr_after_the_player_exits_is_bounded(self) -> None:
+        """The player exits, but a process it started keeps stderr open: the run stops
+        within drain_timeout, naming the held stream and keeping what was read.
+        Failing-before: the final drain joined the stderr reader with no limit, so the
+        run lasted as long as the holder (30 s here) and then reported success."""
+        body = (self.frames((0, 1)) + "; sys.stderr.write('written first\\n'); sys.stderr.flush()"
+                + self.holder("stderr") + "; sys.exit(0)")
+        started = time.monotonic()
+        with self.assertRaises(PlayerOutputHeldOpen) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=150.0,
+                                drain_timeout=2.0)
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertEqual(raised.exception.streams, ("stderr",))
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("stderr stayed open", str(raised.exception))
+        self.assertIn("script_step=1", str(raised.exception.output))
+        self.assertEqual(raised.exception.stderr, "written first\n")
+
+    def test_a_stall_whose_stdout_a_process_still_holds_is_bounded(self) -> None:
+        """The script stalls and a process the player started holds stdout: stopping the
+        player does not end the output, and the stall is still reported within
+        drain_timeout with the frames read. Failing-before: the stall's drain waited on
+        the stdout reader until the holder ended."""
+        # The repeated step comes after the holder starts, so the stall is seen only then.
+        body = (self.frames((0, 1)) + self.holder("stdout") + "; " + self.frames((1,))
+                + "; import threading; threading.Event().wait()")
+        started = time.monotonic()
+        with self.assertRaises(PlayerScriptStalled) as raised:
+            run_scripted_player(self.stand_in(body), cwd=ROOT, env=None, stall_timeout=150.0,
+                                clock=self.stepped_clock(), drain_timeout=2.0)
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertNotIsInstance(raised.exception, PlayerOutputHeldOpen)
+        self.assertEqual(raised.exception.step, 1)
+        self.assertIn("script_step=1", str(raised.exception.output))
+
+    def test_undecodable_output_is_kept_as_escapes(self) -> None:
+        """A byte the text encoding cannot decode neither ends a reader (which made a
+        stdout error look like a stall and lost stderr) nor is dropped."""
+        body = (self.frames((0,)) + "; sys.stdout.buffer.write(b'bad \\x81\\n'); "
+                "sys.stderr.buffer.write(b'err \\x81\\n'); sys.exit(0)")
+        completed = run_scripted_player(self.stand_in(body), cwd=ROOT, env=None,
+                                        stall_timeout=150.0)
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("bad \\x81", completed.stdout)
+        self.assertIn("err \\x81", completed.stderr)
 
 
 class PlayerUiIdSourceTests(unittest.TestCase):
@@ -965,6 +1256,92 @@ class ErrorCodeSourceTests(unittest.TestCase):
         missing = sorted(f"{code} ({path})" for code, path in codes.items()
                          if code not in exact and not any(code.startswith(p) for p in prefixes))
         self.assertEqual(missing, [], "codes raised as cards with no badge in player_error_badge")
+
+    def test_each_code_has_one_badge_row(self) -> None:
+        """The first row that matches wins, so a second row for a code is never shown (#2744)."""
+        state = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        table = state[state.index("k_error_badges[]"):state.index("const char *player_error_badge")]
+        codes_part = table.split("k_error_badge_families")[0]
+        rows = re.findall(r'\{"([A-Z][A-Z0-9_]+)",', codes_part)
+        self.assertGreater(len(rows), 30)
+        repeated = sorted({code for code in rows if rows.count(code) > 1})
+        self.assertEqual(repeated, [], "codes with more than one row in k_error_badges")
+
+
+def _c_code(relative: str) -> str:
+    """A C source with its comments blanked, so a call named only in a comment does not count."""
+    text = (ROOT / relative).read_text(encoding="utf-8")
+    return re.sub(r"/\*.*?\*/|//[^\n]*", " ", text, flags=re.DOTALL)
+
+
+def _c_function_body(code: str, name: str) -> str:
+    """The body of the C function `name` defined at the start of a line in `code`."""
+    found = re.search(r"^[A-Za-z][^;{}\n]*\b" + re.escape(name) + r"\([^)]*\)\s*\{\n(.*?)^\}",
+                      code, re.MULTILINE | re.DOTALL)
+    if found is None:
+        raise AssertionError(f"no definition of {name} found")
+    return found.group(1)
+
+
+class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
+    """#3937: two pieces of wiring no harness reaches. The UI tests run the launcher without an
+    interactive window, where its pace is left as it is, and no test opens the runtime's pause
+    menu with the display's sleep rule attached. These pins read the sources, so removing either
+    call fails here. The rules themselves are tested elsewhere: player_launcher_pace in
+    test_player_state.c (#3740), and sdl3vk_set_play_paused in the sdl3vk selftest (#3750)."""
+
+    def assert_has(self, body: str, pattern: str, message: str) -> None:
+        """Fails with `message` alone: the function's whole body would bury it."""
+        if re.search(pattern, body) is None:
+            self.fail(message)
+
+    def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
+        main = _c_code("src/player/main.c")
+        loop = _c_function_body(main, "main")
+        loop = loop[loop.index("while (run.running"):]
+        for step in ("player_frame_events(&run);", "player_frame_render(&run);"):
+            self.assertIn(step, loop, f"the launcher's loop no longer calls {step}")
+        pace = _c_function_body(main, "player_run_pace")
+        self.assert_has(pace, r"return player_launcher_pace\(run->interactive_window, seen, focused,"
+                              r"\s*run->app\.is_game_running, ui_wait_ms\);",
+                        "player_run_pace no longer asks player_launcher_pace")
+        events = _c_function_body(main, "player_frame_events")
+        self.assert_has(events, r"SDL_WaitEventTimeout\(\s*&event,\s*\(Sint32\)"
+                                r"player_run_pace\(run, ui_wait_ms\)\.wait_ms\)",
+                        "the loop's wait no longer follows the pace")
+        self.assertEqual(events.count("SDL_WaitEventTimeout("), 1,
+                         "the loop waits somewhere the pace does not set")
+        render = _c_function_body(main, "player_frame_render")
+        self.assert_has(render, r"if \(player_run_pace\(run, 0u\)\.draw\)\s*"
+                                r"player_render_active_ui\(",
+                        "the loop no longer skips the draw when the pace says not to draw")
+        self.assertEqual(render.count("player_render_active_ui("), 1,
+                         "the loop draws somewhere the pace does not gate")
+
+    def test_the_pause_menu_lets_the_display_sleep_while_it_is_open(self) -> None:
+        gui = _c_code("src/rt/gui.c")
+        enter = _c_function_body(gui, "gui_pause_enter")
+        self.assert_has(enter, r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
+                        "opening the pause menu no longer lets the display sleep")
+        # The setter only runs if the entry guard lets a closed menu through.
+        self.assert_has(enter, r"if \(!s_sdl3 \|\| s_pause_open\) return;\s*"
+                               r"s_pause_open = 1;\s*sdl3vk_set_play_paused\(1\);",
+                        "opening a closed pause menu no longer reaches the play-paused setter")
+        leave = _c_function_body(gui, "gui_pause_leave")
+        self.assert_has(leave, r"s_pause_open = 0;\s*sdl3vk_set_play_paused\(0\);",
+                        "closing the pause menu no longer keeps the display awake")
+        # The exit guard lets an open menu through, and nothing else returns before the setter.
+        self.assert_has(leave, r"\A\s*#ifdef SR_SDL3VK\s+if \(!s_sdl3 \|\| !s_pause_open\) return;",
+                        "closing an open pause menu no longer reaches the play-paused setter")
+        self.assertEqual(leave[:leave.index("sdl3vk_set_play_paused(0);")].count("return"), 1,
+                         "closing the pause menu can return before the play-paused setter")
+        callers = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "src").rglob("*.c")
+                         if path.name != "sdl3vk.c" and
+                         "sdl3vk_set_play_paused(" in _c_code(path.relative_to(ROOT).as_posix()))
+        self.assertEqual(callers, ["src/rt/gui.c"],
+                         "the play-paused state is set outside the pause menu")
+        self.assertEqual(gui.count("sdl3vk_set_play_paused("), 2,
+                         "gui.c sets the play-paused state outside enter and leave")
 
 
 class LegacyRendererSourceTests(unittest.TestCase):
@@ -1421,18 +1798,206 @@ class TestOnlyMinisigner:
                 f"{base64.b64encode(global_signature).decode('ascii')}\n").encode("utf-8")
 
 
+# A TEST-ONLY minisign 2 signer for the synthetic releases' post-quantum .minisig2:
+# SLH-DSA-SHA2-128s key generation and signing (FIPS 205, Algorithms 18 and 19 with
+# the SHA2 functions of its section 11.2.1), in plain Python with hashlib only. Its key
+# is derived from a fixed label at run time, the same one tests/native/test_nk_sig.c
+# uses, which checks the public key line below with the C signer. It is not the
+# update-signing key: the player accepts it only in the regression build, from
+# NK_UI_TEST_UPDATE_DIR's update_signing_key_pq.pub. One signing takes a few seconds,
+# so signatures are kept per message for the run.
+TEST_ONLY_PQ_SIGNER_LABEL = b"Nakagawa Recomp TEST-ONLY post-quantum update signing key; never for releases"
+TEST_ONLY_PQ_PUBLIC_KEY_LINE = "U0z7SEbtFknfl8IE+9TtdBSuyfqGxBStgKIL1LMB4q7hFr5uzBzoXoJQ"
+_SLH_N, _SLH_H, _SLH_D, _SLH_HP, _SLH_A, _SLH_K, _SLH_W, _SLH_LEN = 16, 63, 7, 9, 12, 14, 16, 35
+_SLH_WOTS_HASH, _SLH_WOTS_PK, _SLH_TREE, _SLH_FORS_TREE, _SLH_FORS_ROOTS, _SLH_WOTS_PRF, _SLH_FORS_PRF = range(7)
+
+
+class _SlhAddress:
+    """The compressed 22-byte ADRS of FIPS 205 section 11.2."""
+
+    def __init__(self, layer: int = 0, tree: int = 0) -> None:
+        self.layer, self.tree, self.kind, self.key_pair, self.word1, self.word2 = layer, tree, 0, 0, 0, 0
+
+    def typed(self, kind: int) -> "_SlhAddress":
+        """A copy of this address with another type, keeping layer, tree and key pair."""
+        other = _SlhAddress(self.layer, self.tree)
+        other.kind, other.key_pair = kind, self.key_pair
+        return other
+
+    def set_type(self, kind: int) -> None:
+        self.kind, self.key_pair, self.word1, self.word2 = kind, 0, 0, 0
+
+    def encode(self) -> bytes:
+        return (bytes([self.layer]) + self.tree.to_bytes(8, "big") + bytes([self.kind])
+                + self.key_pair.to_bytes(4, "big") + self.word1.to_bytes(4, "big")
+                + self.word2.to_bytes(4, "big"))
+
+
+def _slh_base_2b(data: bytes, bits: int, count: int) -> list[int]:
+    out, index, held, total = [], 0, 0, 0
+    for _ in range(count):
+        while held < bits:
+            total, index, held = (total << 8) | data[index], index + 1, held + 8
+        held -= bits
+        out.append((total >> held) & ((1 << bits) - 1))
+    return out
+
+
+class _SlhKey:
+    def __init__(self, sk_seed: bytes, sk_prf: bytes, pk_seed: bytes) -> None:
+        self.sk_seed, self.sk_prf, self.pk_seed = sk_seed, sk_prf, pk_seed
+        self._seeded = hashlib.sha256(pk_seed + bytes(64 - _SLH_N))
+        self.pk_root = self._xmss_node(0, _SLH_HP, _SlhAddress(_SLH_D - 1))
+
+    def _hash(self, address: _SlhAddress, data: bytes) -> bytes:
+        h = self._seeded.copy()
+        h.update(address.encode() + data)
+        return h.digest()[:_SLH_N]
+
+    def _wots_digits(self, message: bytes) -> list[int]:
+        digits = _slh_base_2b(message, 4, 32)
+        checksum = sum(_SLH_W - 1 - d for d in digits) << 4
+        return digits + _slh_base_2b(checksum.to_bytes(2, "big"), 4, 3)
+
+    def _wots(self, address: _SlhAddress, steps: Callable[[int], int]) -> list[bytes]:
+        """Each WOTS+ chain from its secret value, steps(i) steps up."""
+        secret_address = address.typed(_SLH_WOTS_PRF)
+        out = []
+        for i in range(_SLH_LEN):
+            secret_address.word1 = address.word1 = i
+            value = self._hash(secret_address, self.sk_seed)
+            for j in range(steps(i)):
+                address.word2 = j
+                value = self._hash(address, value)
+            out.append(value)
+        return out
+
+    def _xmss_node(self, i: int, z: int, address: _SlhAddress) -> bytes:
+        if z == 0:
+            address.set_type(_SLH_WOTS_HASH)
+            address.key_pair = i
+            return self._hash(address.typed(_SLH_WOTS_PK), b"".join(self._wots(address, lambda _: _SLH_W - 1)))
+        left = self._xmss_node(2 * i, z - 1, address)
+        right = self._xmss_node(2 * i + 1, z - 1, address)
+        address.set_type(_SLH_TREE)
+        address.word1, address.word2 = z, i
+        return self._hash(address, left + right)
+
+    def _xmss_sign(self, message: bytes, leaf: int, address: _SlhAddress) -> tuple[bytes, bytes]:
+        """The XMSS signature of message at leaf, and the tree's root."""
+        auth = [self._xmss_node((leaf >> j) ^ 1, j, address) for j in range(_SLH_HP)]
+        address.set_type(_SLH_WOTS_HASH)
+        address.key_pair = leaf
+        digits = self._wots_digits(message)
+        signature = b"".join(self._wots(address, lambda i: digits[i])) + b"".join(auth)
+        node = self._xmss_node(leaf, 0, address)
+        address.set_type(_SLH_TREE)
+        for j in range(_SLH_HP):
+            address.word1, address.word2 = j + 1, leaf >> (j + 1)
+            node = self._hash(address, auth[j] + node if (leaf >> j) & 1 else node + auth[j])
+        return signature, node
+
+    def _fors_leaf(self, address: _SlhAddress, index: int) -> bytes:
+        secret_address = address.typed(_SLH_FORS_PRF)
+        secret_address.word2 = index
+        return self._hash(secret_address, self.sk_seed)
+
+    def _fors_node(self, i: int, z: int, address: _SlhAddress) -> bytes:
+        if z == 0:
+            secret = self._fors_leaf(address, i)
+            address.word1, address.word2 = 0, i
+            return self._hash(address, secret)
+        left = self._fors_node(2 * i, z - 1, address)
+        right = self._fors_node(2 * i + 1, z - 1, address)
+        address.word1, address.word2 = z, i
+        return self._hash(address, left + right)
+
+    def sign(self, message: bytes, context: bytes, hedge: bytes) -> bytes:
+        """slh_sign (FIPS 205 Algorithm 22) over message with context, hedged with hedge."""
+        mprime = bytes([0, len(context)]) + context + message
+        r = hmac.new(self.sk_prf, hedge + mprime, hashlib.sha256).digest()[:_SLH_N]
+        inner = hashlib.sha256(r + self.pk_seed + self.pk_root + mprime).digest()
+        digest = hashlib.sha256(r + self.pk_seed + inner + bytes(4)).digest()[:30]
+        tree = int.from_bytes(digest[21:28], "big") & ((1 << (_SLH_H - _SLH_HP)) - 1)
+        leaf = int.from_bytes(digest[28:30], "big") & ((1 << _SLH_HP) - 1)
+        address = _SlhAddress(0, tree)
+        address.set_type(_SLH_FORS_TREE)
+        address.key_pair = leaf
+        fors, roots = [], []
+        for i, index in enumerate(_slh_base_2b(digest[:21], _SLH_A, _SLH_K)):
+            fors.append(self._fors_leaf(address, (i << _SLH_A) + index))
+            auth = [self._fors_node((i << (_SLH_A - j)) + ((index >> j) ^ 1), j, address) for j in range(_SLH_A)]
+            fors.extend(auth)
+            node = self._fors_node((i << _SLH_A) + index, 0, address)
+            for j in range(_SLH_A):
+                address.word1, address.word2 = j + 1, ((i << _SLH_A) + index) >> (j + 1)
+                node = self._hash(address, auth[j] + node if (index >> j) & 1 else node + auth[j])
+            roots.append(node)
+        root = self._hash(address.typed(_SLH_FORS_ROOTS), b"".join(roots))
+        out = [r, *fors]
+        for layer in range(_SLH_D):
+            signature, root = self._xmss_sign(root, leaf, _SlhAddress(layer, tree))
+            out.append(signature)
+            leaf, tree = tree & ((1 << _SLH_HP) - 1), tree >> _SLH_HP
+        return b"".join(out)
+
+
+class TestOnlyMinisigner2:
+    """minisign 2.0.0's SLH-DSA formats (src/core/nk_sig.h) over the TEST-ONLY key."""
+
+    _key: _SlhKey | None = None
+    _signatures: dict[tuple[bytes, str], bytes] = {}
+
+    def __init__(self) -> None:
+        label = TEST_ONLY_PQ_SIGNER_LABEL
+        seed = hashlib.sha256(label + b"|seed").digest() + hashlib.sha256(label + b"|seed2").digest()[:16]
+        # minisign calls these 8 bytes the key ID; they are public.
+        self.signer_id = hashlib.sha256(label + b"|id").digest()[:8]
+        if TestOnlyMinisigner2._key is None:
+            TestOnlyMinisigner2._key = _SlhKey(seed[:16], seed[16:32], seed[32:])
+        self._slh = TestOnlyMinisigner2._key
+
+    def public_line(self) -> str:
+        import base64
+        return base64.b64encode(b"SL" + self.signer_id + self._slh.pk_seed + self._slh.pk_root).decode("ascii")
+
+    def public_file(self) -> bytes:
+        number = int.from_bytes(self.signer_id, "little")
+        return f"untrusted comment: minisign2 public key {number:016X}\n{self.public_line()}\n".encode("ascii")
+
+    def minisig2(self, data: bytes, comment_text: str) -> bytes:
+        """What `minisign -S -t comment_text` (2.0.0) writes with an SLH-DSA key: SHA-256
+        of the file and the trusted comment signed under the context "minisign". A fixed
+        TEST-ONLY hedge stands in for minisign's 16 random bytes."""
+        import base64
+        cached = TestOnlyMinisigner2._signatures.get((data, comment_text))
+        if cached is None:
+            message = hashlib.sha256(data).digest() + comment_text.encode("utf-8")
+            signature = self._slh.sign(message, b"minisign", b"TEST-ONLY hedge!")
+            line = base64.b64encode(b"SL" + self.signer_id + signature).decode("ascii")
+            cached = (f"untrusted comment: signature from minisign2 secret key\n{line}\n"
+                      f"trusted comment: {comment_text}\n").encode("utf-8")
+            TestOnlyMinisigner2._signatures[(data, comment_text)] = cached
+        return cached
+
+
 def write_update_fixture(
     folder: Path, version: str = UPDATE_NEWER_VERSION, *, wrong_checksum: bool = False,
     missing_file: bool = False, signed: bool = True, bad_signature: bool = False,
-    player_key: bool = True,
+    player_key: bool = True, signed_pq: bool = True, bad_signature_pq: bool = False,
+    player_key_pq: bool = True,
 ) -> None:
     """Synthetic GitHub answers for Check for updates, as the regression build's
     transport reads them from NK_UI_TEST_UPDATE_DIR: releases.json for
     the Releases API, then each asset by its file name. The ZIP has the release
-    ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt). The checksum file
-    is signed with the TEST-ONLY signer (unless signed is False; bad_signature
-    signs other bytes), and update_signing_key.pub gives the regression player
-    that signer's public key (unless player_key is False: a build with no key)."""
+    ZIP's layout (bin/nakagawa_player.exe and SHA256SUMS.txt), with fixed dates so
+    one release's files are the same bytes in every run. The checksum file is signed
+    both ways with the TEST-ONLY signers: a .minisig (unless signed is False;
+    bad_signature signs other bytes) and a post-quantum .minisig2 (unless signed or
+    signed_pq is False; bad_signature_pq signs other bytes). update_signing_key.pub
+    and update_signing_key_pq.pub give the regression player those signers' public
+    keys (unless player_key is False: a build with no keys; player_key_pq False
+    leaves out the second, which the player treats the same way)."""
     import io
     import zipfile
 
@@ -1444,21 +2009,28 @@ def write_update_fixture(
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {path}\n" for path, data in listed.items())
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as package:
-        for path, data in files.items():
-            package.writestr(path, data)
-        package.writestr("SHA256SUMS.txt", sums)
+        for path, data in [*files.items(), ("SHA256SUMS.txt", sums.encode("ascii"))]:
+            package.writestr(zipfile.ZipInfo(path, date_time=(2026, 11, 4, 12, 0, 0)), data)
     data = archive.getvalue()
     (folder / name).write_bytes(data)
     digest = "0" * 64 if wrong_checksum else hashlib.sha256(data).hexdigest()
     checksum = f"{digest}  {name}".encode("ascii") + b"\r\n"
     (folder / f"{name}.sha256").write_bytes(checksum)
     signer = TestOnlyMinisigner()
+    signer_pq = TestOnlyMinisigner2()
     if player_key:
         (folder / "update_signing_key.pub").write_bytes(signer.public_file())
-    signature = signer.minisig(checksum + (b"tampered" if bad_signature else b""),
-                               f"nakagawa-recomp {version} windows-x64 zip checksum")
+        if player_key_pq:
+            (folder / "update_signing_key_pq.pub").write_bytes(signer_pq.public_file())
+    comment = f"nakagawa-recomp {version} windows-x64 zip checksum"
+    signature = signer.minisig(checksum + (b"tampered" if bad_signature else b""), comment)
     if signed:
         (folder / f"{name}.sha256.minisig").write_bytes(signature)
+    signed_pq = signed and signed_pq
+    signature_pq = b""
+    if signed_pq:
+        signature_pq = signer_pq.minisig2(checksum + (b"tampered" if bad_signature_pq else b""), comment)
+        (folder / f"{name}.sha256.minisig2").write_bytes(signature_pq)
     tag = f"v{version}"
     release = {
         "tag_name": tag,
@@ -1478,6 +2050,10 @@ def write_update_fixture(
         release["assets"].append(  # type: ignore[union-attr]
             {"name": f"{name}.sha256.minisig", "size": len(signature), "state": "uploaded",
              "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig"})
+    if signed_pq:
+        release["assets"].append(  # type: ignore[union-attr]
+            {"name": f"{name}.sha256.minisig2", "size": len(signature_pq), "state": "uploaded",
+             "browser_download_url": f"{UPDATE_DOWNLOAD_PREFIX}{tag}/{name}.sha256.minisig2"})
     (folder / "releases.json").write_text(json.dumps([release]), encoding="utf-8")
 
 
@@ -1900,15 +2476,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
             started = time.perf_counter()
             with hold_test_stick_lock(saves / ".nakagawa-stick.lock") if hold_stick_lock else nullcontext():
-                completed = subprocess.run(
-                    args,
-                    cwd=ROOT,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=effective_timeout,
-                    check=False,
-                )
+                completed = run_scripted_player(args, cwd=ROOT, env=env,
+                                                stall_timeout=effective_timeout)
             wall_seconds = time.perf_counter() - started
             if os.environ.get(PLAYER_UI_ECHO_ENV) == "1":
                 sys.stderr.write(completed.stdout)
@@ -2004,9 +2573,11 @@ class NativePlayerUiTests(unittest.TestCase):
             "WAIT_VIEW=ready_library,10000",
             "WAIT_PACKAGE_STATUS=INCOMPATIBLE,3000",
             "WAIT_VIEW=error,5000",
+            "WAIT_OUTDATED_SCAN=7000",
             "QUIT",
         ]
-        expected = DEFAULT_BASE_TIMEOUT_SECONDS + 2.5 + 10.0 + 3.0 + 5.0 + TIMEOUT_BUFFER_SECONDS
+        expected = (DEFAULT_BASE_TIMEOUT_SECONDS + 2.5 + 10.0 + 3.0 + 5.0 + 7.0 +
+                    TIMEOUT_BUFFER_SECONDS)
         self.assertEqual(compute_effective_timeout(events), expected)
 
     @unittest.skipUnless(sys.platform == "win32", "legacy %USERPROFILE%\\Nakagawa\\data migration warning is Windows-only")
@@ -2434,6 +3005,13 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("39", selected, "End reaches the last game")
         self.assertEqual(selected[-1], "0", "Home comes back to the first game")
         self.assertLess(selected.index("39"), len(selected) - 1)
+
+    def test_the_launcher_lets_the_display_sleep(self) -> None:
+        """#3750: SDL keeps the display awake from video start; the launcher, a menu that can
+        stay open for hours, gives the system its screen saver and display sleep back."""
+        run = self.next_ui_run("library", ("WAIT_MS=50",))
+        self.assertIn("[PLAYER_UI_TEST] display_may_sleep=1", str(run["stdout"]),
+                      "the launcher keeps the display awake")
 
     def test_next_ui_library_follows_the_saved_sort(self) -> None:
         """The library's grid follows the saved sort: Recently added puts the last
@@ -3140,6 +3718,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER_UI_TEST] pick_taken what=fonts main_thread=1", stdout)
         self.assertNotIn("main_thread=0", stdout)
 
+    def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
+        """#4031: Android's picker answers Choose font files with several content://
+        documents, and the launcher imported only the first. The regression build answers
+        the picker with three (PICK_FILES), through the launcher's own callback, queue and
+        import worker.
+
+        A desktop cannot open a content:// document, so each of the three is reported as
+        not imported, by name, and nothing is imported: that every one is reported is the
+        check. Failing before: one line, for the first document only."""
+        documents = ("ltn0.pgf", "jpn0.pgf", "kr0.pgf")
+        picked = "|".join(f"content://com.example/document/primary%3AFonts%2F{name}"
+                          for name in documents)
+        run = self.run_player(
+            "psp-fonts",
+            ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             f"PICK_FILES={picked}", "WAIT_MS=2000"))
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assert_next_ui_active(stdout)
+        self.assertIn("[PLAYER_UI_TEST] pick_file answered", stdout)
+        reported = re.findall(r"^\[PLAYER\] FONT_NOT_IMPORTED: (\S+): not imported: "
+                              r"Nakagawa could not open the picked file", stderr, re.MULTILINE)
+        self.assertEqual(reported, list(documents), stderr)
+
     def test_settings_factory_reset_asks_then_moves_the_data_aside(self) -> None:
         """Owner 2026-10-29: Factory reset asks first, with Keep everything focused.
 
@@ -3169,6 +3770,14 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertRegex(after, r"-backup-\d{8}-\d{6}(-\d+)?$")
             self.assertTrue(after.startswith(before), (before, after))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+
+    def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
+        refused = self.run_player("factory-reset", dedicated_data_root=True)
+        frames = refused["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[0]["view"], "error")
+        self.assertEqual(frames[0]["error"], "FACTORY_RESET_UNVERIFIED_ROOT")
+        self.assertNotIn("Factory reset: moved", refused["stdout"])
 
     def test_next_ui_mouse_and_keyboard_reach_the_add_card(self) -> None:
         click = self.run_player("library", ("MOUSE_MOVE=794,257", "MOUSE_DOWN", "MOUSE_UP"))
@@ -3539,10 +4148,11 @@ class NativePlayerUiTests(unittest.TestCase):
         "texpack_remove": str(0x455B),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
+        "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
     }
-    # From Resolution, Down runs through the Game card's remaining rows to the button row,
-    # which it enters at Third-party notices. Graphics preset is now on Settings > Enhanced.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 5
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
+    # before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -4078,6 +4688,24 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(settings.get("graphics_preset"), "custom")
         self.assertEqual(settings.get("resolution_scale"), 2, "Resolution stepped from 1x to 2x")
 
+    def test_next_ui_settings_save_backup_buttons_are_saved(self) -> None:
+        """Both Auto save backups buttons update the saved count."""
+        for tabs, control, initial, expected in (
+            (5, "save_backups_down", 1, 0),
+            (6, "save_backups_up", 19, 20),
+        ):
+            with self.subTest(control=control):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_TAB", "WAIT_MS=40") * tabs +
+                    ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"save_backup_keep": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1], self.SETTINGS_FOCUS[control])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertEqual(settings.get("save_backup_keep"), expected)
+
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
         focus = self.SETTINGS_FOCUS
@@ -4270,8 +4898,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_TIMING_REASON = "60 FPS game logic changes the game's speed, so it earns nothing."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # seventeen stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 17), "KEY_RETURN",
+    # nineteen stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # A game's page declares SAVES, CHEATS (a user's own game, #2639) and BACK before the
@@ -4715,6 +5343,85 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("assert_device_resets result=PASS actual=0", stdout)
         self.assertIn("assert_device_resets result=PASS actual=1", stdout)
         self.assertNotIn("assert_device_resets result=FAIL", stdout)
+
+    @staticmethod
+    def frames_after(stdout: str, marker: str) -> list[dict[str, str]]:
+        """The frame records printed after the first line that starts with `marker`."""
+        lines = stdout.splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(marker))
+        return parse_frames("\n".join(lines[start + 1:]))
+
+    def test_idle_launcher_presents_only_its_heartbeat(self) -> None:
+        """#4027: a launcher left alone lays its frame out at every wake but presents one
+        only when it differs from what the window shows, and once a heartbeat
+        (PLAYER_LAUNCHER_HEARTBEAT_MS, player_launcher_present_due), so the window never
+        holds a frame older than that. Failing-before: every wake presented, about 20 a
+        second at the 50 ms idle wake."""
+        heartbeat_ms = source_number("src/player/player_state.h",
+                                     r"#define PLAYER_LAUNCHER_HEARTBEAT_MS (\d+)u",
+                                     "the launcher's heartbeat")
+        run = self.run_player("ready", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500", "WAIT_MS=4000"))
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        idle = self.frames_after(stdout, "[PLAYER_UI_TEST] wait_ms=4000 started")
+        presented = [frame for frame in idle if frame["presented"] == "1"]
+        # The library's package check runs again now and then on a worker; its result is an
+        # event, which presents (test_every_event_presents_its_frame).
+        lines = stdout.splitlines()
+        start = lines.index("[PLAYER_UI_TEST] wait_ms=4000 started")
+        checks = sum(line.startswith("[PLAYER_UI_TEST] package_check ") for line in lines[start:])
+        # Most wakes were laid out and not presented. The floor follows the presents, not the
+        # wake rate, so a loaded host that wakes less often still passes; failing-before, every
+        # wake presented and the two counts were equal.
+        self.assertGreaterEqual(len(idle), 2 * len(presented), stdout)
+        self.assertLessEqual(len(presented), 4000 // heartbeat_ms + 1 + checks, stdout)
+        self.assertGreaterEqual(len(presented), 4000 // heartbeat_ms - 1, stdout)
+        # Nothing changed, so every frame shows the same picture, drawn or not.
+        self.assertEqual(len({frame["pixels"] for frame in idle}), 1, stdout)
+
+    def test_every_event_presents_its_frame(self) -> None:
+        """#4027: input, focus, a window shown again or moved to another display's scale,
+        and a render device reset each present the frame of the pass they arrive in, even
+        when the frame's draw list is unchanged (the window may have lost what it showed).
+        Each is the script step that frame reports (script_step counts from 1)."""
+        steps = ("WAIT_LAID_OUT=5000", "WAIT_MS=1500",
+                 "FOCUS_LOST", "WAIT_MS=1300", "FOCUS_GAINED", "WAIT_MS=1300",
+                 "WINDOW_EXPOSED", "WAIT_MS=1300", "DISPLAY_SCALE_CHANGED", "WAIT_MS=1300",
+                 "RENDER_DEVICE_RESET", "WAIT_MS=1300", "MOUSE_MOVE=4,4", "WAIT_MS=1300",
+                 "MOUSE_WHEEL=-1", "WAIT_MS=1300", "KEY_RIGHT", "WAIT_MS=1300")
+        run = self.run_player("ready", steps)
+        stdout = str(run["stdout"])
+        self.assert_next_ui_active(stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        for index, step in enumerate(steps, start=1):
+            if step.startswith("WAIT_"):
+                continue
+            first = next(frame for frame in frames if int(frame["script_step"]) == index)
+            self.assertEqual(first["presented"], "1", f"{step}: {first}")
+        # Between the events the launcher was idle: most of its wakes presented nothing.
+        idle = [frame for frame in frames if int(frame["script_step"]) >= 1 and
+                steps[int(frame["script_step"]) - 1] == "WAIT_MS=1300"]
+        self.assertGreater(sum(frame["presented"] == "0" for frame in idle),
+                           len(idle) // 2, stdout)
+
+    def test_a_screen_that_changes_without_an_event_presents(self) -> None:
+        """#4027: a change no SDL event reports (a synthetic build the frame loop polls to
+        its end) still presents the frame that shows it: its draw list differs from the
+        window's. Every frame whose view differs from the frame before was presented."""
+        run = self.run_player("library", ("START_SYNTHETIC_BUILD=2", "WAIT_MS=2200"),
+                              wait_background=True)
+        stdout = str(run["stdout"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        # A view an action changed after the frame was drawn shows from the next frame.
+        changes = [index for index in range(1, len(frames))
+                   if frames[index]["view"] != frames[index - 1]["view"]]
+        self.assertTrue(changes, stdout)
+        for index in changes:
+            shown = frames[index:index + 2]
+            self.assertIn("1", [frame["presented"] for frame in shown],
+                          f"{frames[index]['view']}: {stdout}")
 
     def music_workers(self, stdout: str) -> list[str]:
         return [line for line in stdout.splitlines()
@@ -6221,7 +6928,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_settings_opens_controls_and_esc_returns(self) -> None:
         """Settings > Controls opens the next UI's controller page; Esc comes back.
 
-        Right from Scaling, the last GAME row, is Menu sounds beside it, and Controls is the
+        Right from Scaling is Menu sounds beside it, and Controls is the
         row under that: a settings row keeps Left and Right in its row (it reached the button
         row before). Esc on the controller page focuses Controls again."""
         focus = self.SETTINGS_FOCUS
@@ -6543,8 +7250,9 @@ class NativePlayerUiTests(unittest.TestCase):
             requests[1:],
             [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
              UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
+             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2",
              UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip"],
-            "the checksum file and its signature first, then the ZIP, each once")
+            "the checksum file and its two signatures first, then the ZIP, each once")
         installed = steps[-1]
         # The player writes its own separator, not the one of the Python running this test
         # (MSYS2's python has os.sep "/" on Windows), so compare the path's last components.
@@ -6654,6 +7362,43 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(phases[-1], 2, stdout)
             self.assertIn("about.txt", names)
 
+    JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+
+    def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
+        """The frames of a one-title library, the Japanese face read on first need, or with
+        NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500"),
+            env_extra={"NK_UI_TEST_EAGER_FONTS": "1"} if eager else None,
+            library_titles=1, library_first_title_name=title_name)
+        stdout = run["stdout"]
+        assert isinstance(stdout, str)
+        frames = [frame for frame in parse_frames(stdout) if frame["view"] == "library"]
+        self.assertGreater(len(frames), 3, stdout)
+        return frames
+
+    def test_a_latin_library_never_reads_the_japanese_font(self) -> None:
+        """#4027: the Japanese face (most of the font set's bytes) is read only when a text
+        needs it. A library of Latin names draws the same picture without ever reading it.
+        Failing-before: the launcher read every face at start-up and reported no font_bytes."""
+        lazy = self.library_fonts("Synthetic title", eager=False)
+        eager = self.library_fonts("Synthetic title", eager=True)
+        japanese = self.JAPANESE_FONT.stat().st_size
+        self.assertEqual({frame["font_bytes"] for frame in eager}, {eager[0]["font_bytes"]})
+        self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
+                         {int(eager[0]["font_bytes"]) - japanese})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
+    def test_a_japanese_title_draws_with_its_font_from_its_first_frame(self) -> None:
+        """#4027: a Japanese title name reads the Japanese face while its first frame is laid
+        out, so no frame shows it with missing glyphs, and the library looks as it did with
+        every face read at start-up."""
+        name = "テスト ゲーム"  # katakana: "test game"
+        lazy = self.library_fonts(name, eager=False)
+        eager = self.library_fonts(name, eager=True)
+        self.assertEqual({frame["font_bytes"] for frame in lazy}, {eager[0]["font_bytes"]})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
     def test_problem_report_counts_every_file_beyond_the_list(self) -> None:
         """Audit 2026-11-17 F-8e71bba5: the page lists 16 of the report's files and says
         "and N more" for the rest, counted from every file the ZIP holds.
@@ -6722,27 +7467,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
 
     def test_update_download_with_a_bad_signature_is_refused(self) -> None:
-        """Owner request (v0.0.2): the checksum is trusted only under a valid signature
-        from the player's key; a bad one stops before the ZIP is asked for."""
+        """Owner request (v0.0.2): the checksum is trusted only under valid signatures
+        from the player's keys; a bad one, classic or post-quantum (#3949), stops before
+        the ZIP is asked for."""
         if sys.platform != "win32":
             self.skipTest("the update download runs on Windows only")
-        _, steps, requests = self.update_run(
-            "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
-            {"bad_signature": True})
-        self.assertEqual(steps[-1]["update"], "failed", steps)
-        self.assertEqual(steps[-1]["error"], "UPDATE_SIGNATURE_INVALID")
-        self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
-        self.assertEqual(
-            requests[1:],
-            [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
-             UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig"],
-            "the ZIP is never requested")
+        for fixture in ({"bad_signature": True}, {"bad_signature_pq": True}):
+            with self.subTest(fixture=fixture):
+                _, steps, requests = self.update_run(
+                    "updates", self.UPDATE_TO_DOWNLOAD + (f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}",),
+                    fixture)
+                self.assertEqual(steps[-1]["update"], "failed", steps)
+                self.assertEqual(steps[-1]["error"], "UPDATE_SIGNATURE_INVALID")
+                self.assertEqual(steps[-1]["zip"], "none", "nothing is kept or offered to install")
+                self.assertEqual(
+                    requests[1:],
+                    [UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig",
+                     UPDATE_DOWNLOAD_PREFIX + f"v{UPDATE_NEWER_VERSION}/nakagawa-recomp-{UPDATE_NEWER_VERSION}-windows-x64.zip.sha256.minisig2"],
+                    "the ZIP is never requested")
 
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
-        """A build with no update-signing key, or a release with no signature, still
-        shows the newer version, but Download is not offered: Enter opens the release
-        page, and nothing past the release list is requested."""
-        for fixture in ({"player_key": False}, {"signed": False}):
+        """A build without both update-signing keys, or a release without both
+        signatures (a classic-only .minisig included, #3949), still shows the newer
+        version, but Download is not offered: Enter opens the release page, and nothing
+        past the release list is requested."""
+        for fixture in ({"player_key": False}, {"player_key_pq": False}, {"signed": False},
+                        {"signed_pq": False}):
             with self.subTest(fixture=fixture):
                 run, steps, requests = self.update_run(
                     "updates", self.UPDATE_TO_DOWNLOAD + ("WAIT_MS=500",), fixture)
@@ -8393,6 +9144,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     ROUTE_REBUILD = "7"
     OUTDATED_LABEL = "Built_by_an_older_Nakagawa._Rebuild_for_the_latest_fixes."
+    # The scan hashes this checkout's source tree: well under a second here, a few on a
+    # loaded hosted runner. The limit only ends a scan that never finishes.
+    OUTDATED_SCAN_LIMIT_MS = 60000
 
     def test_package_built_by_an_older_nakagawa_suggests_a_rebuild_and_still_plays(self) -> None:
         """Owner decision 2026-10-29: a v0.0.1-built package is outdated, not refused.
@@ -8402,10 +9156,14 @@ class NativePlayerUiTests(unittest.TestCase):
         once at start (Later here), keeps a library line, labels the title, and
         a PLAY asks once before launching (Play anyway here). Failing-before:
         nothing read the package's build identity, so the package was simply
-        ready, with no prompt, label or reminder."""
+        ready, with no prompt, label or reminder.
+
+        The script waits for the scan's result, not for a time: the scan hashes the
+        source tree on a worker, and a fixed 2.5 s ran out before it on a slow hosted
+        runner, so Escape closed the library instead of the prompt (#3735)."""
         run = self.run_player(
             "ready",
-            ("WAIT_MS=2500",
+            (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
              "KEY_ESCAPE", "WAIT_MS=300",            # the prompt: Later
              "KEY_RETURN", "WAIT_MS=400",            # open the title
              "KEY_RETURN", "WAIT_MS=300",            # PLAY: the reminder
@@ -8416,6 +9174,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env_extra=self.CLI_INSTALL_ROOT,
         )
         self.assert_next_ui_active(str(run["stdout"]))
+        self.assertIn("wait_outdated_scan result=PASS outdated=1 prompt=1", str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
         prompted = [frame for frame in frames if frame.get("rebuild_prompt", "0") == "1"]
@@ -8455,14 +9214,21 @@ class NativePlayerUiTests(unittest.TestCase):
         The package records this checkout's identity, computed in Python
         (source_tree_digest and the tool hashes); the player computes its own
         in C from the same tree. Any disagreement would call every package
-        outdated: here nothing is, no prompt shows, and PLAY launches at once."""
+        outdated: here nothing is, no prompt shows, and PLAY launches at once.
+        The title opens only once the scan's result is in, so "nothing is outdated" is
+        the scan's answer, not a scan still running (#3735). The scan needs the source
+        tree, found through tools/nk_cli.py: without CLI_INSTALL_ROOT it found none and
+        judged no package, so a player whose identity disagreed passed here too."""
         run = self.run_player(
             "ready",
-            ("WAIT_MS=2500", "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1500"),
+            (f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}",
+             "KEY_RETURN", "WAIT_MS=400", "KEY_RETURN", "WAIT_MS=1500"),
             post_build_ready=True, wait_background=True,
             package_built_by="current",
+            env_extra=self.CLI_INSTALL_ROOT,
         )
         self.assert_next_ui_active(str(run["stdout"]))
+        self.assertIn("wait_outdated_scan result=PASS outdated=0 prompt=0", str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
         scanned = [frame for frame in frames if frame.get("outdated_scanned", "0") == "1"]
@@ -8653,6 +9419,42 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(last["next_route"], "1")
         self.assertEqual(last["next_focus"], self.LIBRARY_ADD)
         self.assertEqual(last["selected_disc"], "TEST00005")
+
+    # Build for Android (#3956, player_ui_nk.h), as the frame records print them.
+    TITLE_ANDROID = str(0x2024)
+    ANDROID_CHOOSE = str(0x4481)
+    ANDROID_BUILD = str(0x4482)
+    ROUTE_ANDROID = "13"
+
+    def test_build_for_android_opens_its_dialog_and_takes_the_apk_picked(self) -> None:
+        """#3956: Build for Android on a game's page opens its dialog with Choose APK
+        focused; the APK picked moves the focus to Build; Back returns to the button.
+        Nothing is built: the press on Build is never made."""
+        apk = str(ROOT / "build" / "synthetic-nakagawa.apk")
+        # One game the user added (SCAL00000): the samples offer no Build for Android. Its
+        # page opens on Saves; Down passes the play mode to Build for Android, beside Add to
+        # Steam in the row under the cards.
+        to_android = ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_DOWN", "WAIT_MS=80")
+        run = self.run_player(
+            "library", (*to_android, "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={apk}",
+                        "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=200"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assert_next_ui_active(str(run["stdout"]))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [(frame["next_route"], frame["next_focus"]) for frame in frames]
+        self.assertIn(("2", self.TITLE_ANDROID), focus, "the title page offers Build for Android")
+        dialog = [frame for frame in frames if frame["next_route"] == self.ROUTE_ANDROID]
+        self.assertGreater(len(dialog), 1, f"Build for Android opens its dialog: {focus}")
+        self.assertEqual(dialog[1]["next_focus"], self.ANDROID_CHOOSE,
+                         "with no APK, Choose APK has the first focus")
+        self.assertIn("pick_file answered", str(run["stdout"]), "Choose APK asked for the picker")
+        self.assertEqual(dialog[-1]["next_focus"], self.ANDROID_BUILD,
+                         "the APK picked moves the focus to Build")
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                         ("2", self.TITLE_ANDROID), "Back returns to the button")
+        self.assertEqual(frames[-1]["view"], frames[0]["view"], "nothing was built")
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
@@ -10357,7 +11159,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
     })
     # File names and download fields the update check formats, never shown as words.
     UPDATE_CHECK_FILE_NAMES = frozenset({
-        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.partial"',
+        '"nakagawa-recomp-%s-windows-x64.zip"', '"%s.sha256"', '"%s.minisig"', '"%s.minisig2"',
+        '"%s.partial"',
         '"%.*s%cSTART HERE.txt"', '"%.*s%cunins000.exe"', '"%s\\\\SHA256SUMS.txt"', '"SHA256SUMS.txt"',
         '"%s\\\\tar.exe"', '"%s\\\\bin\\\\nakagawa_player.exe"', '"bin\\\\nakagawa_player.exe"',
         '"nakagawa-update"', '"github.com"',

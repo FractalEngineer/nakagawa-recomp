@@ -29,6 +29,44 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # The player's own target and the libraries whose PUBLIC include directories it inherits.
 CMAKE_PLAYER_TARGET = "nakagawa_player"
+# The TEST-ONLY minisign 2 (SLH-DSA-SHA2-128s) public key line of
+# tests/native/test_nk_sig.c, which checks it; it signs nothing outside the tests.
+TEST_ONLY_MINISIGN2_PUBLIC_KEY = "U0z7SEbtFknfl8IE+9TtdBSuyfqGxBStgKIL1LMB4q7hFr5uzBzoXoJQ"
+# The TEST-ONLY minisign (Ed25519) public key line of tests/native/test_nk_sig.c; it signs
+# nothing outside the tests.
+TEST_ONLY_MINISIGN_PUBLIC_KEY = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
+TEST_ONLY_KEY_COMMENT = "untrusted comment: minisign public key D0A699A2C54C0C9E"
+
+
+def update_key_reader_cases() -> tuple[tuple[str, dict[str, str]], ...]:
+    """Key files and the line each build's key reader takes from them ("" stops the
+    build), per kind: "Ed" for the Ed25519 key, "SL" for the SLH-DSA one."""
+    line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
+    pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
+    cases = {
+        f"{comment}\r\n{line}\r\n": line,
+        f"{comment}\n{line}": line,
+        f"{line}\n": line,
+        f"  {comment}\n{line}\n": line,
+        f"{comment}\n": "",
+        f"{comment}\n{line[:-1]}\n": "",
+        f"{comment}\n{line}\n{line}\n": "",
+        f"another comment\n{line}\n": "",
+        f"{comment}\nRU{line[2:]}\n": "",
+        f"{comment}\n{line[:-1]}!\n": "",
+        # 56 base64 characters that decode, but to "E`" rather than "Ed".
+        f"{comment}\nRWA{line[3:]}\n": "",
+    }
+    pq_cases = {
+        f"{comment}\n{pq_line}\n": pq_line,
+        f"{pq_line}": pq_line,
+        f"{comment}\n{line}\n": "",
+        f"{comment}\n{pq_line[:-1]}\n": "",
+        f"{comment}\n{pq_line}\n{pq_line}\n": "",
+        # 56 base64 characters that decode, but to "S@" rather than "SL".
+        f"{comment}\nU0A{pq_line[3:]}\n": "",
+    }
+    return (("Ed", cases), ("SL", pq_cases))
 CMAKE_PLAYER_LIBRARIES = ("nakagawa_core", "nk_update_sig")
 # CMake adds this folder only for the generated version resource script; the Makefile
 # passes it to windres as --include-dir, not to the C compiler.
@@ -444,8 +482,8 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertIn(library, self.cmake_text)
 
     def test_update_signature_sources_and_key_parity(self) -> None:
-        """Both build systems link the update signature check into the player and its
-        test, and read the update-signing key from the same one committed file."""
+        """Both build systems link the update signature checks into the player and its
+        test, and read the two update-signing keys from the same committed files."""
         for src in (
             "src/core/nk_sig.c",
             "third_party/monocypher/monocypher.c",
@@ -455,48 +493,50 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertIn(src, self.cmake_text, f"Missing {src} in CMakeLists.txt")
         for text in (self.makefile_text, self.cmake_text):
             self.assertIn("assets/update_signing_key.pub", text)
+            self.assertIn("assets/update_signing_key_pq.pub", text)
             self.assertIn("NK_UPDATE_SIGNING_KEY", text)
+            self.assertIn("NK_UPDATE_SIGNING_KEY_PQ", text)
+            self.assertIn("NK_SIG_TEST_SIGNER", text)
         self.assertIn("test_nk_sig", self.cmake_text)
+        # The TEST-ONLY signer is the tests' alone: the player links the plain library.
+        player_cmake = self.cmake_text.split("add_executable(nakagawa_player", 1)[1]
+        self.assertNotIn("nk_update_sig_test", player_cmake.split("add_executable(", 1)[0])
         # The Makefile passes the key to the player, the regression player and the test.
         self.assertEqual(self.makefile_text.count("$(NK_UPDATE_KEY_DEFS)"), 3)
         self.assertIn("nk_update_sig", self.cmake_text.split("add_executable(nakagawa_player", 1)[1])
 
     def test_update_signing_key_reader(self) -> None:
-        """The Makefile's key reader takes a minisign public key file or its bare line,
-        and prints nothing (which stops the build) for anything else."""
-        match = re.search(
-            r'^NK_UPDATE_KEY_LINE := .*?"\$\(PYTHON\)" -c "(.*?)" "\$\(NK_UPDATE_KEY_FILE\)"',
-            self.makefile_text, re.MULTILINE,
-        )
-        self.assertIsNotNone(match, "the Makefile reads the key with one Python command")
+        """The Makefile's key reader takes a minisign public key file of the asked kind or
+        its bare line, and prints nothing (which stops the build) for anything else; one
+        key without the other stops the build too."""
+        match = re.search(r'^NK_UPDATE_KEY_READER := (.*)$', self.makefile_text, re.MULTILINE)
+        self.assertIsNotNone(match, "the Makefile reads the keys with one Python command")
         assert match is not None
         code = match.group(1)
+        for name, kind in (("NK_UPDATE_KEY_FILE", "Ed"), ("NK_UPDATE_KEY_PQ_FILE", "SL")):
+            self.assertRegex(
+                self.makefile_text,
+                rf'"\$\(PYTHON\)" -c "\$\(NK_UPDATE_KEY_READER\)" "\$\({name}\)" {kind}\)',
+            )
         python = shutil.which("python") or shutil.which("python3")
         if not python:
             self.skipTest("Python is required for the behavioural check")
-        # The TEST-ONLY minisign public key of tests/native/test_nk_sig.c; it signs
-        # nothing outside the tests.
-        line = "RWSeDEzFopmm0LdwefFMjtRkQtZckksdhfycG9vMHzmHiu5pl16/wA81"
-        comment = "untrusted comment: minisign public key D0A699A2C54C0C9E"
-        cases = {
-            f"{comment}\r\n{line}\r\n": line,
-            f"{comment}\n{line}": line,
-            f"{line}\n": line,
-            f"{comment}\n": "",
-            f"{comment}\n{line[:-1]}\n": "",
-            f"{comment}\n{line}\n{line}\n": "",
-            f"another comment\n{line}\n": "",
-            f"{comment}\nRU{line[2:]}\n": "",
-            f"{comment}\n{line[:-1]}!\n": "",
-        }
+        line, comment = TEST_ONLY_MINISIGN_PUBLIC_KEY, TEST_ONLY_KEY_COMMENT
+        pq_line = TEST_ONLY_MINISIGN2_PUBLIC_KEY
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "update_signing_key.pub"
-            for content, expected in cases.items():
-                with self.subTest(content=content):
-                    path.write_bytes(content.encode("ascii"))
-                    proc = subprocess.run([python, "-c", code, str(path)],
-                                          capture_output=True, text=True, timeout=60)
-                    self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            for kind, table in update_key_reader_cases():
+                for content, expected in table.items():
+                    with self.subTest(kind=kind, content=content):
+                        path.write_bytes(content.encode("ascii"))
+                        proc = subprocess.run([python, "-c", code, str(path), kind],
+                                              capture_output=True, text=True, timeout=60)
+                        self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
+            # An Ed key is not accepted as the post-quantum one.
+            path.write_bytes(f"{comment}\n{line}\n".encode("ascii"))
+            proc = subprocess.run([python, "-c", code, str(path), "SL"],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.stdout.strip(), "", proc.stderr)
             # A malformed committed key stops the build at parse time, even for help.
             path.write_bytes(f"{comment}\nnot a key\n".encode("ascii"))
             make = shutil.which("mingw32-make") or shutil.which("make")
@@ -509,6 +549,68 @@ class BuildSystemParityTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
             self.assertIn("is not a minisign public key", proc.stdout + proc.stderr)
+            # A good key without its post-quantum partner stops the build as well.
+            path.write_bytes(f"{comment}\n{line}\n".encode("ascii"))
+            missing = Path(tmp) / "absent_pq.pub"
+            proc = subprocess.run(
+                [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}",
+                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("committed together or not at all", proc.stdout + proc.stderr)
+            # Both keys together pass the parse.
+            pq_path = Path(tmp) / "update_signing_key_pq.pub"
+            pq_path.write_bytes(f"{comment}\n{pq_line}\n".encode("ascii"))
+            proc = subprocess.run(
+                [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
+                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}",
+                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                cwd=ROOT, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_cmake_update_signing_key_reader_matches_the_makefile(self) -> None:
+        """CMakeLists.txt's key reader, run in CMake script mode with the prefixes its
+        own calls pass, takes the same line as the Makefile's reader from every key
+        file, and stops the configure (exit 1) where the Makefile's prints nothing."""
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("CMake is required for the behavioural check")
+        function = re.search(r"^function\(nk_read_update_key .*?^endfunction\(\)$",
+                             self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(function, "CMakeLists.txt reads the keys with one function")
+        assert function is not None
+        prefixes = {}
+        for name, kind in (("NK_UPDATE_KEY_FILE", "Ed"), ("NK_UPDATE_KEY_PQ_FILE", "SL")):
+            call = re.search(rf'nk_read_update_key\("\$\{{{name}\}}" "([^"]+)"', self.cmake_text)
+            self.assertIsNotNone(call, f"CMakeLists.txt reads {name}")
+            assert call is not None
+            prefixes[kind] = call.group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "read_key.cmake"
+            script.write_text(function.group(0) + "\n"
+                              'nk_read_update_key("${KEY_FILE}" "${KEY_PREFIX}" key)\n'
+                              'message("KEY=${key}")\n', encoding="ascii")
+            path = Path(tmp) / "update_signing_key.pub"
+            for kind, table in update_key_reader_cases():
+                for content, expected in table.items():
+                    with self.subTest(kind=kind, content=content):
+                        path.write_bytes(content.encode("ascii"))
+                        proc = subprocess.run(
+                            [cmake, f"-DKEY_FILE={path.as_posix()}",
+                             f"-DKEY_PREFIX={prefixes[kind]}", "-P", str(script)],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        if expected:
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertIn(f"KEY={expected}", proc.stderr.splitlines())
+                        else:
+                            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                            # CMake wraps its error text.
+                            self.assertIn("is not a minisign public key of its kind",
+                                          " ".join(proc.stderr.split()))
 
     def test_test_targets_parity(self) -> None:
         """Verify all native core test targets exist in both build systems."""
@@ -529,6 +631,31 @@ class BuildSystemParityTests(unittest.TestCase):
                              f"CMakeLists.txt builds no {target}")
             self.assertRegex(self.cmake_text, rf"add_test\(NAME \S+ COMMAND {target}\b",
                              f"CMakeLists.txt runs no {target}")
+
+    def test_package_builder_test_definitions_parity(self) -> None:
+        """test_package_builder gets the same compile definitions from both builds (#3924).
+
+        NK_PLAYER_UI_REGRESSION_TEST compiles the switch that keeps find_python_pass off the
+        host's own interpreters. Without it the CMake binary found a host CPython 3.15 and its
+        store-stub probe case failed, while the Makefile binary passed. Each build names its
+        own scratch directory, so only SR_SELFTEST_BUILD_ROOT's value may differ.
+        """
+        recipe = re.search(r"^define PACKAGE_BUILDER_TEST_BIN_CMD\n(.*?)^endef",
+                           (ROOT / "mk/native_ui_tests.mk").read_text(encoding="utf-8"),
+                           re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(recipe, "mk/native_ui_tests.mk has no PACKAGE_BUILDER_TEST_BIN_CMD")
+        assert recipe is not None
+        make_defs = dict(re.findall(r"(?<!\S)-D([A-Za-z_]\w*)(?:=(\S+))?", recipe.group(1)))
+        block = re.search(r"^target_compile_definitions\(test_package_builder PRIVATE\n(.*?)^\)",
+                          self.cmake_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(block, "CMakeLists.txt gives test_package_builder no compile definitions")
+        assert block is not None
+        cmake_defs = dict(re.findall(r"^\s*([A-Za-z_]\w*)(?:=(\S+))?\s*$", block.group(1), re.MULTILINE))
+        self.assertIn("NK_PLAYER_UI_REGRESSION_TEST", make_defs)
+        self.assertEqual(set(cmake_defs), set(make_defs))
+        for name in set(make_defs) - {"SR_SELFTEST_BUILD_ROOT"}:
+            with self.subTest(name=name):
+                self.assertEqual(cmake_defs[name], make_defs[name])
 
     def test_public_pgf_backend_and_test_sources(self) -> None:
         """Public Make builds and both test systems compile the same reader test."""
@@ -927,7 +1054,51 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
 
 
 _COUNT_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
-                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+                "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+                "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+                "twenty": 20, "thirty": 30}
+
+
+def _help_counts(description: str) -> list[int]:
+    """The variant counts a ``make help`` line states: ``fourteen broken``, ``14 broken``, ``builds
+    thirteen binaries``, ``twenty-eight broken`` (28, not the ``eight`` inside it).  A word before
+    ``binaries`` that is not a count (``linked binaries``) is no count.  A word before ``broken`` is
+    always a count, and a hyphenated word only part of which is a count word (``ninety-four``)
+    always one too, so either raises when this table cannot read it: a count this table cannot read
+    never passes unchecked (review of #3706: ``kills forty broken`` and ``13 broken`` were skipped)."""
+    counts = []
+    for phrase, noun in re.findall(r"(?<![\w-])(\d+|[a-z]+(?:-[a-z]+)*) (broken|binaries)\b", description):
+        if phrase.isdigit():
+            counts.append(int(phrase))
+            continue
+        parts = phrase.split("-")
+        known = [part in _COUNT_WORDS for part in parts]
+        if not any(known) and noun == "binaries":
+            continue
+        if not all(known):
+            raise ValueError(f"cannot read the count {phrase!r}; add its words to _COUNT_WORDS")
+        counts.append(sum(_COUNT_WORDS[part] for part in parts))
+    return counts
+
+
+#: The mutant targets whose ``make help`` line states how many broken variants they kill.
+_COUNTED_MUTANT_TARGETS = frozenset({
+    "ge-vertex-cache-mutants", "ge-list-window-mutants", "ge-aa-line-mutants",
+    "gpu-coherence-selftest-snapbar-mutants", "gpu-coherence-twin-mutants", "gpu-dst-read-mutants",
+    "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-line-mutants",
+})
+
+
+def _recipe_variant_count(makefile: str, target: str) -> int | None:
+    """How many variants the ``for m in ...; do`` list of *target*'s recipe runs, or None when the
+    makefile has no recipe for *target* or the recipe has no such list."""
+    start = re.search(rf"(?m)^{re.escape(target)}:", makefile)
+    if start is None:
+        return None
+    end = makefile.find("\n\n", start.start())
+    recipe = makefile[start.start():end if end != -1 else len(makefile)]
+    loop = re.search(r"for [mn] in ((?:[^;\\]|\\\n)+); do", recipe)
+    return None if loop is None else len(loop.group(1).replace("\\", " ").split())
 
 
 class GpuCoherenceMutantWiringTests(unittest.TestCase):
@@ -980,6 +1151,52 @@ class GpuCoherenceMutantWiringTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn(target, documented, f"gpu-coherence-selftest runs {target}, which docs/CI.md does not list")
         self.assertEqual(len(run), len(set(run)), f"gpu-coherence-selftest runs a mutant target twice: {run}")
+
+    def test_make_help_counts_match_the_variants_each_mutant_recipe_runs(self) -> None:
+        """``make help`` says how many broken variants a mutant target kills; the recipe's
+        ``for m in ...`` list is the number it runs (#3602: the lines target said twelve, ran 14)."""
+        makefile = (ROOT / "mk/selftests.mk").read_text(encoding="utf-8")
+        public = (ROOT / "mk/public_targets.mk").read_text(encoding="utf-8")
+        checked = []
+        for target, description in re.findall(r"(?m)^HELP_DESCRIPTION_(\S+) := (.+)$", public):
+            said = _help_counts(description)
+            if not said:
+                continue
+            with self.subTest(target=target):
+                variants = _recipe_variant_count(makefile, target)
+                self.assertIsNotNone(
+                    variants, f"make help counts {target}'s variants, but mk/selftests.mk has no recipe for "
+                    "it with a `for m in ...; do` variant list")
+                for count in said:
+                    self.assertEqual(
+                        count, variants, f"make help says {target} runs {count} variants; its recipe runs {variants}")
+                checked.append(target)
+        # A count dropped from, or reworded out of, one of these lines would take its target out of
+        # the check above without a failure (review of #3706).
+        self.assertLessEqual(_COUNTED_MUTANT_TARGETS, set(checked),
+                             "make help no longer states a count this check reads for these targets")
+
+    def test_help_counts_read_whole_count_words(self) -> None:
+        """A hyphenated count is the whole number, not its last word (review of #3706: ``twenty-eight
+        broken`` read as eight), and a count this table cannot read fails instead of passing."""
+        self.assertEqual(_help_counts("kills fourteen broken variants (builds fourteen binaries)"), [14, 14])
+        self.assertEqual(_help_counts("kills twenty-eight broken variants"), [28])
+        self.assertEqual(_help_counts("kills 13 broken textured-line variants"), [13])
+        with self.assertRaisesRegex(ValueError, "'forty'"):
+            _help_counts("kills forty broken variants")
+        with self.assertRaisesRegex(ValueError, "'kills'"):
+            _help_counts("kills broken textured-line variants")
+        self.assertEqual(_help_counts("remove intermediates while preserving linked binaries"), [])
+        with self.assertRaisesRegex(ValueError, "ninety-four"):
+            _help_counts("kills ninety-four broken variants")
+
+    def test_recipe_variant_count_names_a_missing_recipe(self) -> None:
+        """A counted target with no recipe is None (a named failure above), not a bare ``str.index`` error."""
+        continued = "\\" + "\n"  # a backslash continuation, as the twin target's list has
+        makefile = f"a-mutants:\n\t@for m in 1 2 {continued}\t\t3; do echo $$m; done\n\nb-mutants:\n\t@echo none\n"
+        self.assertEqual(_recipe_variant_count(makefile, "a-mutants"), 3)
+        self.assertIsNone(_recipe_variant_count(makefile, "b-mutants"))
+        self.assertIsNone(_recipe_variant_count(makefile, "c-mutants"))
 
 
 # The gpu-coherence mutant families that build one binary per mutant, each with the macro it switches on.
@@ -1155,6 +1372,69 @@ class GpuMutantSharedObjectTests(unittest.TestCase):
                 self.assertIn(f"and not in {self.TU} alone", done.stderr)
                 self.assertEqual(calls, [])
                 self.assertFalse(Path(objdir).exists())
+
+
+class SdlBootstrapWarningScopeTests(unittest.TestCase):
+    """NK_BOOTSTRAP_SDL3 builds SDL3 with SDL's own warnings, not the project's -Werror (#3614).
+
+    Runs CMakeLists.txt's own warning block and SDL3 bootstrap block in a scratch project, with
+    FETCHCONTENT_SOURCE_DIR_SDL3 pointing at a stand-in SDL source, so nothing is downloaded.
+    The stand-in, and a project target declared after the bootstrap, each compile a signed and
+    unsigned comparison: GCC 13 refused SDL's own k_rem_pio2.c for the same -Wsign-compare.
+    """
+
+    WARNING = "int nk_compare(int a, unsigned b) { return a < b; }\n"
+
+    @staticmethod
+    def _block(cmake_text: str, opener: str, indent: str) -> str:
+        start = cmake_text.index(opener)
+        end = cmake_text.index(f"\n{indent}endif()", start) + len(f"\n{indent}endif()")
+        return cmake_text[start:end]
+
+    def _harness(self, root: Path) -> Path:
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        warnings = self._block(cmake_text, "if(MSVC)\n", "")
+        bootstrap = self._block(cmake_text, "    if(NOT SDL3_FOUND AND NK_BOOTSTRAP_SDL3)", "    ")
+        self.assertIn("-Werror", warnings)
+        self.assertIn("FetchContent_MakeAvailable(SDL3)", bootstrap)
+        sdl = root / "sdl"
+        sdl.mkdir()
+        (sdl / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(SDL3 LANGUAGES C)\n"
+            "add_library(sdl_stand_in STATIC k_rem_pio2.c)\n", encoding="utf-8")
+        (sdl / "k_rem_pio2.c").write_text(self.WARNING, encoding="utf-8")
+        project = root / "project"
+        project.mkdir()
+        (project / "after.c").write_text(self.WARNING, encoding="utf-8")
+        (project / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(nk_bootstrap_harness LANGUAGES C)\n"
+            f"{warnings}\noption(NK_BOOTSTRAP_SDL3 \"\" ON)\n{bootstrap}\n"
+            "add_library(nk_after STATIC after.c)\n", encoding="utf-8")
+        build = root / "build"
+        configured = subprocess.run(
+            ["cmake", "-S", str(project), "-B", str(build), "-DNK_BOOTSTRAP_SDL3=ON",
+             f"-DFETCHCONTENT_SOURCE_DIR_SDL3={sdl}", "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"],
+            capture_output=True, text=True, timeout=300, check=False)
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        return build
+
+    def _build(self, build: Path, target: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["cmake", "--build", str(build), "--target", target],
+                              capture_output=True, text=True, timeout=300, check=False)
+
+    @unittest.skipIf(os.name == "nt", "the stand-in warning is the GCC and Clang -Wsign-compare one")
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is not installed")
+    def test_the_bootstrapped_sdl_builds_without_the_projects_werror(self):
+        with tempfile.TemporaryDirectory(prefix="nk-sdl-bootstrap-") as temporary:
+            build = self._harness(Path(temporary))
+            sdl = self._build(build, "sdl_stand_in")
+            self.assertEqual(sdl.returncode, 0,
+                             "the project's -Werror reached the bootstrapped SDL3:\n"
+                             + sdl.stdout + sdl.stderr)
+            # The project's own targets declared after the bootstrap still build with -Werror.
+            after = self._build(build, "nk_after")
+            self.assertNotEqual(after.returncode, 0, after.stdout + after.stderr)
+            self.assertIn("sign-compare", after.stdout + after.stderr)
 
 
 if __name__ == "__main__":

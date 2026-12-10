@@ -4663,6 +4663,19 @@ static bool package_cache_text(const JsonNode *node) {
     return node && node->type == JSON_STRING;
 }
 
+/* An Android target triple, as the NDK Clang reports it (-dumpmachine:
+ * "aarch64-unknown-linux-android29"): its last field is "android" and an optional API
+ * level. "<CC>:unavailable", the key's name for a compiler that was not found, is not. */
+static bool package_target_is_android(const char *target) {
+    const char *field = strrchr(target, '-');
+    field = field ? field + 1 : target;
+    if (strncmp(field, "android", 7) != 0) return false;
+    for (field += 7; *field; field++) {
+        if (*field < '0' || *field > '9') return false;
+    }
+    return true;
+}
+
 static bool package_validate_cache(const JsonNode *package,
                                    const char *input_executable_hash,
                                    char *error, size_t error_size) {
@@ -4682,6 +4695,13 @@ static bool package_validate_cache(const JsonNode *package,
     static const char * const native_component_keys[] = {
         "generated_code_digest", "compiler_identity", "compiler_target",
         "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch", NULL
+    };
+    /* sdl3_library_sha256, the libSDL3.so an Android package links (#3967), is checked
+       against the target below. */
+    static const char * const native_component_allowed[] = {
+        "generated_code_digest", "compiler_identity", "compiler_target",
+        "runtime_source_digest", "compile_flags", "link_flags", "runtime_abi_epoch",
+        "sdl3_library_sha256", NULL
     };
     static const char * const compatibility_keys[] = {
         "current_epoch", "generated_code_reusable", NULL
@@ -4708,7 +4728,8 @@ static bool package_validate_cache(const JsonNode *package,
         !package_check_object(components, "$.cache.key.aot.components", aot_component_keys,
                               aot_component_keys, error, error_size) ||
         !package_check_object(native_components, "$.cache.key.native.components",
-                              native_component_keys, native_component_keys, error, error_size)) return false;
+                              native_component_allowed, native_component_keys, error,
+                              error_size)) return false;
     if (!package_string(obj_get(cache, "format"), &value) ||
         strcmp(value, "nakagawa-aot-cache") != 0 ||
         !package_number(obj_get(cache, "schema_version"), NK_AOT_CACHE_SCHEMA_VERSION) ||
@@ -4778,6 +4799,26 @@ static bool package_validate_cache(const JsonNode *package,
         !package_cache_text(obj_get(native_components, "link_flags")) ||
         !package_number(obj_get(native_components, "runtime_abi_epoch"), NK_AOT_RUNTIME_ABI_EPOCH)) {
         snprintf(error, error_size, "package cache native key is invalid or incompatible");
+        return false;
+    }
+    /* An Android package links the libSDL3.so of the APK it was built for, and its key names
+       that library. One without it predates the component and may link another SDL3. */
+    const JsonNode *sdl3_library = obj_get(native_components, "sdl3_library_sha256");
+    const char *compiler_target = obj_get(native_components, "compiler_target")->u.str_val;
+    const bool android = compiler_target && package_target_is_android(compiler_target);
+    if (sdl3_library && !package_sha256(sdl3_library, NULL)) {
+        snprintf(error, error_size,
+                 "package cache native key sdl3_library_sha256 is not a SHA-256; rebuild the package from the current inputs.");
+        return false;
+    }
+    if (android && !sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key for an Android target names no sdl3_library_sha256 (the libSDL3.so it links); rebuild the package from the current inputs.");
+        return false;
+    }
+    if (!android && sdl3_library) {
+        snprintf(error, error_size,
+                 "package cache native key names sdl3_library_sha256 for a target that is not Android; rebuild the package from the current inputs.");
         return false;
     }
     return true;
@@ -5485,6 +5526,95 @@ static bool nk_title_manifest_read_experimental_profile_impl(
     return valid;
 }
 
+bool nk_title_manifest_read_package_title(
+    const NkRuntimePackageInfo *package, const char *disc_id, const char *title_id,
+    NkTitleEntrySnapshot *out_title, char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], digest[65];
+    char *text = NULL;
+    size_t length = 0;
+    if (!package || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package->launch_manifest_path[0] ||
+        !package_read_json(package->launch_manifest_path, NK_MANIFEST_MAX_BYTES,
+                           NULL, &text, &length, error_buf, error_buf_len)) return false;
+    package_hash_bytes(text, length, digest);
+    if (strcmp(digest, package->launch_manifest_sha256) != 0) {
+        free(text);
+        if (error_buf && error_buf_len) snprintf(error_buf, error_buf_len,
+            "Packaged title manifest differs from the build input.");
+        return false;
+    }
+    OverlayStorageSlot *validated = (OverlayStorageSlot *)calloc(1, sizeof(*validated));
+    bool matches = false;
+    if (validated) {
+        nk_title_catalog_lock();
+        bool parsed = nk_manifest_validate_buffer_locked(
+            text, length, false, validated, error_buf, error_buf_len);
+        const NkTitleEntry *title = &validated->entry;
+        matches = parsed && title->id && strcmp(title->id, title_id) == 0 &&
+            title->primary_disc_id && strcmp(title->primary_disc_id, normalized) == 0 &&
+            nk_title_catalog_snapshot_copy_locked(title, out_title);
+        nk_title_catalog_unlock();
+    }
+    free(validated);
+    free(text);
+    if (!matches && error_buf && error_buf_len && !error_buf[0]) {
+        snprintf(error_buf, error_buf_len,
+            "Packaged title manifest is invalid or does not match the library disc.");
+    }
+    return matches;
+}
+
+static bool package_entry_matches(const JsonNode *node, uint32_t address) {
+    char expected[11];
+    const char *actual = NULL;
+    snprintf(expected, sizeof(expected), "0x%08x", (unsigned)address);
+    return package_string(node, &actual) && strcmp(actual, expected) == 0;
+}
+
+bool nk_title_manifest_read_package_title_for_display(
+    const char *user_data_root, const char *disc_id, const char *enhancement_package_id,
+    const char *title_id, uint32_t player_abi_version, NkTitleEntrySnapshot *out_title,
+    char *error_buf, size_t error_buf_len) {
+    if (error_buf && error_buf_len) error_buf[0] = '\0';
+    if (out_title) memset(out_title, 0, sizeof(*out_title));
+    char normalized[10], relative[NK_MAX_PATH], root[NK_MAX_PATH * 2];
+    char path[NK_MAX_PATH * 2], *text = NULL;
+    size_t length = 0;
+    if (!user_data_root || !out_title || !title_id ||
+        !nk_manifest_normalize_disc_id(disc_id, normalized) ||
+        !package_variant_relative(normalized, enhancement_package_id, relative, sizeof(relative)) ||
+        !package_join_path(root, sizeof(root), user_data_root, relative) ||
+        !package_path_is_within(user_data_root, root) ||
+        !package_direct_file(root, "package.json", path, sizeof(path)) ||
+        !package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error_buf, error_buf_len)) return false;
+    JsonNode *package = json_parse(text, length, error_buf, error_buf_len);
+    free(text);
+    if (!package) return false;
+    const char *exe_relative = NULL, *exe_hash = NULL, *input_exe_hash = NULL;
+    NkRuntimePackageInfo info = {0};
+    bool valid = package_validate_contract(package, title_id, player_abi_version,
+                    &exe_relative, &exe_hash, &input_exe_hash, error_buf, error_buf_len) &&
+        package_direct_file(root, "title-manifest.json", info.launch_manifest_path,
+                            sizeof(info.launch_manifest_path));
+    if (valid) {
+        snprintf(info.launch_manifest_sha256, sizeof(info.launch_manifest_sha256), "%s",
+                 obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+        valid = nk_title_manifest_read_package_title(
+            &info, normalized, title_id, out_title, error_buf, error_buf_len) &&
+            package_entry_matches(obj_get(obj_get(package, "executable"), "guest_entry"),
+                                   out_title->entry.executable_entry) &&
+            package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                   out_title->entry.run_entry);
+    }
+    json_free(package);
+    if (!valid) nk_title_catalog_snapshot_release(out_title);
+    return valid;
+}
+
 bool nk_title_manifest_read_experimental_profile(
     const char *user_data_root, const char *disc_id, const char *title_id,
     const char *selected_executable, NkTitleEntrySnapshot *out_title,
@@ -6126,14 +6256,41 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (is_experimental) {
         char profile_hash[65];
         char profile_error[320] = "";
-        if (!nk_title_manifest_read_experimental_profile(
+        char manifest_path[NK_MAX_PATH * 2];
+        bool has_manifest = package_join_path(manifest_path, sizeof(manifest_path),
+                                               package_root, "title-manifest.json") &&
+                            !nk_platform_path_missing(manifest_path);
+        if (has_manifest) {
+            NkTitleEntrySnapshot snapshot = {0};
+            bool valid = package_direct_file(package_root, "title-manifest.json",
+                                               resolved_info.launch_manifest_path,
+                                               sizeof(resolved_info.launch_manifest_path));
+            snprintf(resolved_info.launch_manifest_sha256,
+                     sizeof(resolved_info.launch_manifest_sha256), "%s",
+                     obj_get(obj_get(obj_get(package, "inputs"), "manifest"), "sha256")->u.str_val);
+            valid = valid && nk_title_manifest_read_package_title(
+                &resolved_info, normalized, title_id, &snapshot,
+                profile_error, sizeof(profile_error));
+            valid = valid && package_entry_matches(
+                        obj_get(obj_get(package, "executable"), "guest_entry"),
+                        snapshot.entry.executable_entry) &&
+                    package_entry_matches(obj_get(obj_get(package, "runtime"), "run_entry"),
+                                          snapshot.entry.run_entry);
+            nk_title_catalog_snapshot_release(&snapshot);
+            if (!valid) {
+                package_rebuild_reason(reason, reason_size, profile_error[0] ? profile_error :
+                    "Packaged title manifest is missing or its launch entries differ from the package.");
+                json_free(package);
+                return NK_RUNTIME_PACKAGE_STALE;
+            }
+        } else if (!nk_title_manifest_read_experimental_profile(
                 user_data_root, normalized, title_id, selected_executable,
                 NULL, profile_hash, profile_error, sizeof(profile_error))) {
             package_rebuild_reason(reason, reason_size, profile_error);
             json_free(package);
             return NK_RUNTIME_PACKAGE_STALE;
         }
-        if (strcmp(input_exe_hash, profile_hash) != 0) {
+        if (!has_manifest && strcmp(input_exe_hash, profile_hash) != 0) {
             package_rebuild_reason(reason, reason_size,
                 "Package executable input hash is stale for the experimental profile.");
             json_free(package);
@@ -6268,6 +6425,224 @@ static NkRuntimePackageStatus nk_title_manifest_validate_aot_package_checked(
     if (out_info) *out_info = resolved_info;
     if (reason && reason_size) snprintf(reason, reason_size, "Runtime package is valid for %s.", normalized);
     return NK_RUNTIME_PACKAGE_OK;
+}
+
+/* Copy into a new, private staging tree. The package validator hashes the
+ * copied bytes, so a concurrent edit to the inbox cannot change what Play uses. */
+static bool package_import_copy(const char *from, const char *to, const char *relative) {
+    char source[NK_MAX_PATH * 2], destination[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    if (!package_direct_file(from, relative, source, sizeof(source)) ||
+        !package_join_path(destination, sizeof(destination), to, relative)) return false;
+    const char *slash = strrchr(relative, '/');
+    if (slash) {
+        char subdir[NK_MAX_PATH];
+        size_t length = (size_t)(slash - relative);
+        if (length >= sizeof(subdir)) return false;
+        memcpy(subdir, relative, length);
+        subdir[length] = '\0';
+        if (!package_join_path(parent, sizeof(parent), to, subdir) ||
+            !nk_platform_mkdir_p_private(parent)) return false;
+    } else {
+        snprintf(parent, sizeof(parent), "%s", to);
+    }
+    int64_t size = nk_platform_get_file_size(source);
+    if (size < 0) return false;
+    FILE *input = nk_platform_open_regular_file(source);
+    if (!input) return false;
+    FILE *output = nk_platform_fopen_private(destination, "wbx");
+    bool ok = output != NULL;
+    uint8_t buffer[32768];
+    while (ok && size > 0) {
+        size_t count = size < (int64_t)sizeof(buffer) ? (size_t)size : sizeof(buffer);
+        ok = !manifest_cancelled() && fread(buffer, 1, count, input) == count &&
+             fwrite(buffer, 1, count, output) == count;
+        size -= (int64_t)count;
+    }
+    if (ok) ok = fgetc(input) == EOF && !ferror(input) && nk_platform_sync_file(output);
+    if (output && fclose(output) != 0) ok = false;
+    fclose(input);
+    return ok && nk_platform_sync_dir(parent);
+}
+
+static bool package_import_artifacts(const char *source, const char *destination) {
+    char path[NK_MAX_PATH * 2], error[128];
+    char *text = NULL;
+    size_t length = 0;
+    if (!nk_platform_mkdir_p_private(destination) ||
+        !package_import_copy(source, destination, NK_AOT_COMPLETION_MANIFEST) ||
+        !package_direct_file(destination, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error))) {
+        return false;
+    }
+    JsonNode *manifest = json_parse(text, length, error, sizeof(error));
+    free(text);
+    if (!manifest) return false;
+    const JsonNode *artifacts = obj_get(manifest, "artifacts");
+    bool ok = artifacts && artifacts->type == JSON_ARRAY && artifacts->u.arr.count != 0;
+    for (size_t i = 0; ok && i < artifacts->u.arr.count; i++) {
+        const char *relative = NULL;
+        ok = package_string(obj_get(artifacts->u.arr.items[i], "path"), &relative) &&
+             package_import_copy(source, destination, relative);
+    }
+    json_free(manifest);
+    return ok && nk_platform_sync_dir(destination);
+}
+
+static bool package_import_is_arm64_library(const char *path) {
+    static const unsigned char magic[] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
+    const char *extension = strrchr(path, '.');
+    if (!extension || strcmp(extension, ".so") != 0) return false;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return false;
+    unsigned char header[64];
+    bool ok = fread(header, 1, sizeof(header), file) == sizeof(header) &&
+              memcmp(header, magic, sizeof(magic)) == 0 &&
+              header[16] == 3 && header[17] == 0 && /* ET_DYN */
+              header[18] == 183 && header[19] == 0; /* EM_AARCH64 */
+    fclose(file);
+    return ok;
+}
+
+/* Completion covers what was copied. The input identity also names the guest
+ * modules the runtime needs, so an omitted module must fail the import even
+ * when every listed completion artifact is intact. */
+static bool package_import_modules_match(const char *package, const char *identity_path,
+                                         char *reason, size_t reason_size) {
+    char error[128] = "";
+    char *text = NULL;
+    size_t length = 0;
+    if (!package_read_json(identity_path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length,
+                           error, sizeof(error))) return false;
+    JsonNode *identity = json_parse(text, length, error, sizeof(error));
+    free(text);
+    if (!identity) return false;
+    const JsonNode *modules = obj_get(identity, "modules");
+    bool ok = modules && modules->type == JSON_ARRAY;
+    for (size_t i = 0; ok && i < modules->u.arr.count; i++) {
+        const JsonNode *module = modules->u.arr.items[i];
+        const char *name = NULL, *expected = NULL;
+        char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2], actual[65];
+        ok = package_string(obj_get(module, "name"), &name) &&
+             is_valid_relative_path(name, false) && !strchr(name, '/') &&
+             package_sha256(obj_get(module, "sha256"), &expected);
+        if (ok) {
+            int written = snprintf(relative, sizeof(relative), "modules/%s", name);
+            ok = written > 0 && (size_t)written < sizeof(relative) &&
+                 package_direct_file(package, relative, path, sizeof(path)) &&
+                 package_hash_file(path, actual) && strcmp(actual, expected) == 0;
+        }
+        if (!ok && reason && reason_size) snprintf(reason, reason_size,
+            "The packaged guest module is missing or differs from its input: modules/%.200s.",
+            name ? name : "(unknown)");
+    }
+    json_free(identity);
+    return ok;
+}
+
+static bool package_import_install_identity(const char *root, const char *disc,
+                                            const char *source, const char *target,
+                                            const char *parent) {
+    char identities[NK_MAX_PATH * 2];
+    if (!package_join_path(identities, sizeof(identities), root, "title-input-identities") ||
+        !nk_platform_mkdir_p_private(parent) || !package_path_is_within(root, parent))
+        return false;
+    int moved = nk_rename_noreplace_utf8(source, target);
+    if (moved < 0) return false;
+    if (moved > 0) {
+        /* Also handles retry after an interrupted import published the identity
+         * before its package. A differing record is never replaced. */
+        char existing[NK_MAX_PATH * 2], expected[65], actual[65];
+        if (!package_local_identity_file(root, disc, existing) ||
+            !package_hash_file(source, expected) || !package_hash_file(existing, actual) ||
+            strcmp(expected, actual) != 0) return false;
+    }
+    return nk_platform_sync_dir(parent) && nk_platform_sync_dir(identities) &&
+           nk_platform_sync_dir(root);
+}
+
+bool nk_title_manifest_import_android_package(
+    const char *inbox, const char *user_data_root, const char *disc_id,
+    const char *title_id, bool is_experimental, const char *selected_executable,
+    const char *disc_version, const char *iso_path, uint32_t player_abi_version,
+    char *reason, size_t reason_size
+) {
+    const char *failure = "The Android package inbox or library disc is unavailable.";
+    char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
+    char target[NK_MAX_PATH * 2], target_identity[NK_MAX_PATH * 2];
+    char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
+    char source[NK_MAX_PATH * 2], staging[NK_MAX_PATH] = "";
+    char staged_package[NK_MAX_PATH * 2], staged_identity[NK_MAX_PATH * 2];
+    uint8_t nonce[8];
+    char leaf[40];
+    bool created = false;
+    if (!inbox || !*inbox || !iso_path || !*iso_path ||
+        !nk_manifest_normalize_disc_id(disc_id, disc)) goto done;
+    snprintf(package_relative, sizeof(package_relative), "packages/%s", disc);
+    snprintf(identity_parent_relative, sizeof(identity_parent_relative), "title-input-identities/%s", disc);
+    snprintf(identity_relative, sizeof(identity_relative), "%s/title-input-identity.json",
+             identity_parent_relative);
+    if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
+        !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
+        !package_path_is_within(inbox, source)) goto done;
+    failure = "The Android package cannot be imported over an existing library package.";
+    if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
+        !nk_platform_path_missing(target)) goto done;
+    failure = "Could not create private staging for the Android package.";
+    if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
+    snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
+             (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
+             (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
+    if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
+        !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
+    created = true;
+    failure = "Could not stage the inbox package and its title input identity.";
+    if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
+        !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
+        !package_import_artifacts(source, staged_package) ||
+        !package_import_copy(inbox, staging, identity_relative)) goto done;
+    if (is_experimental) {
+        char profile[48];
+        snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
+        failure = "Could not stage the existing library disc's experimental profile.";
+        if (!package_import_copy(user_data_root, staging, profile)) goto done;
+    }
+    NkRuntimePackageInfo info;
+    if (nk_title_manifest_validate_aot_package(
+            staging, disc, NULL, title_id, is_experimental, selected_executable,
+            disc_version, iso_path, player_abi_version, &info, reason, reason_size)
+        != NK_RUNTIME_PACKAGE_OK) {
+        failure = NULL; /* The normal validator supplied the exact reason. */
+        goto done;
+    }
+    failure = "The inbox package does not contain an arm64 Android shared library.";
+    if (!package_import_is_arm64_library(info.executable_path)) goto done;
+    if (reason && reason_size) reason[0] = '\0';
+    if (!package_import_modules_match(staged_package, staged_identity, reason, reason_size)) {
+        failure = reason && reason_size && reason[0] ? NULL
+            : "The imported title input identity could not be read to verify its guest modules.";
+        goto done;
+    }
+    failure = "The inbox identity could not be installed or conflicts with the library identity.";
+    if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
+        !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
+        !package_import_install_identity(user_data_root, disc, staged_identity,
+                                         target_identity, identity_parent)) goto done;
+    failure = "The verified Android package could not be installed without replacing a library package.";
+    if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
+        !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
+        !nk_platform_sync_dir(user_data_root) ||
+        nk_rename_noreplace_utf8(staged_package, target) != 0 ||
+        !nk_platform_sync_dir(packages)) goto done;
+    if (reason && reason_size) reason[0] = '\0';
+    if (!nk_platform_remove_tree(staging, NULL))
+        fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    return true;
+
+done:
+    if (created && !nk_platform_remove_tree(staging, NULL))
+        fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
+    if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
+    return false;
 }
 
 /* -----------------------------------------------------------------------------

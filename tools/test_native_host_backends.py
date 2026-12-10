@@ -593,7 +593,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                      "void gui_pause_leave(void) {",
                      "static void gui_quit_request(void) {",
                      "static SrPauseFrame gui_pause_quit(void) {",
-                     "int gui_stop_requested(void) {"):
+                     "int gui_stop_requested(void) {",
+                     "static void gui_renderer_lost_check(void) {"):
             body = _function_body(gui, head)
             code = [line.split("//", 1)[0] for line in body.splitlines()
                     if not line.lstrip().startswith("*")]
@@ -602,9 +603,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
             self.assertEqual(exits, [], f"{head} ends the process from inside the presenter")
         self.assertNotIn("gui_window_closed_exit", gui)
         # gui_pump (SDL3, Win32), gui_present (GPU and software presenters), the pause overlay's
-        # frame (poll, present) and leave (poll), its Quit to library (#1159), and the pause's
-        # own quit helper.
+        # frame (poll, present) and leave (poll), its Quit to library (#1159), the pause's own
+        # quit helper, and the named stop of a renderer that turned terminal (#3741).
         sites = {"if (!sdl3vk_poll()) gui_quit_request();": 2,
+                 "GUI_RENDERER_LOST_BOUNDARY);\n    gui_quit_request();\n}": 1,
                  "if (msg.message == WM_QUIT) { gui_quit_request(); continue; }": 1,
                  "if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();": 1,
                  "if (cpu_result == 0) gui_quit_request();": 1,
@@ -626,6 +628,14 @@ class NativeHostExitSourceTests(unittest.TestCase):
         present = _function_body(gui, "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {")
         self.assertLess(present.index("if (s_quit_requested) {"), present.index("present_slot_due()"),
                         "a frame is presented after a quit request")
+        # A renderer that turns terminal is a named stop (#3741) on both presents: every flip ends
+        # in gui_present_end, which the selftest drives, and Ace's held frame checks after its own.
+        self.assertIn("gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));",
+                      present)
+        end = _function_body(gui, "static void gui_present_end(int accepted, int display_busy) {")
+        self.assertIn("gui_renderer_lost_check();", end)
+        held = _function_body(gui, "void gui_ace_vblank(uint32_t vcount) {")
+        self.assertIn("if (result == 0) gui_quit_request();\n    gui_renderer_lost_check();", held)
 
         shutdown = _function_body(gui, "void gui_shutdown(void) {")
         self.assertLess(shutdown.index("sr_perf_shutdown();"), shutdown.index("gui_release_presenter();"),
@@ -719,6 +729,44 @@ class NativeHostExitSourceTests(unittest.TestCase):
                         "the overlay host's fonts must go before SDL shuts down")
         self.assertIn("s_pause_host = NULL;", release)
         self.assertIn("s_pause_host_tried = 0;", release)
+
+    def test_an_active_timing_package_refuses_the_acceptance_checkpoint(self) -> None:
+        """#3946 review: an active timing package rewrites game logic, so the acceptance checkpoint
+        must refuse it by name and never reach PASS. No selftest reaches gui_init or the checkpoint's
+        parse (both are outside gui-present-selftest); the full runtime is run for it, without a
+        window, by display-smoke-timing-package. This pins the source beside that run, as the Ace
+        refusal is pinned: dropping or inverting either check in these lines fails here."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        parse = _function_body(gui, "static void gui_headless_acceptance_parse(void) {")
+        refusal = ("    if (g_timing_package_on) {\n"
+                   '        fprintf(stderr, "TIMING_PACKAGE: the acceptance checkpoint needs an '
+                   'authentic run; refused\\n");\n'
+                   "        s_headless_accept_invalid = 1;\n"
+                   "        s_headless_accept_timing = 1;\n"
+                   "        return;\n"
+                   "    }\n")
+        self.assertTrue(refusal in parse, "an active timing package no longer refuses the checkpoint")
+        self.assertLess(parse.index("s_headless_accept_requested = 1;"), parse.index(refusal),
+                        "the timing refusal runs before the checkpoint is known to be asked for")
+        self.assertLess(parse.index(refusal), parse.index("strtoull("),
+                        "a frame target is read for a run whose timing package is active")
+        self.assertEqual(gui.count("s_headless_accept_timing = 1;"), 1,
+                         "the timing refusal is set somewhere other than the checkpoint's parse")
+        ready = _function_body(gui, "int gui_headless_acceptance_ready(void) {")
+        self.assertTrue("return s_headless_accept_requested && !s_headless_accept_invalid &&" in ready,
+                      "a refused checkpoint can still become ready")
+
+        init = _function_body(gui, "void gui_init(const char *title) {")
+        event = ("    if (s_headless_accept_requested && s_headless_accept_timing) {\n"
+                 '        sr_gui_boot_event("BOOT_EVENT phase=headless_acceptance status=FAIL '
+                 'reason=timing_package");\n'
+                 "        return;\n"
+                 "    }\n")
+        self.assertTrue(event in init, "a timing-package refusal is no longer named in the boot events")
+        self.assertLess(init.index("gui_headless_acceptance_parse();"), init.index(event))
+        for later in ("reason=invalid_frame_target", "reason=offscreen_presenter"):
+            self.assertLess(init.index(event), init.index(later),
+                            f"a timing-package run is reported as {later} instead")
 
 
     def test_pause_notice_is_wired_when_the_menu_is_unavailable(self) -> None:

@@ -8,6 +8,12 @@
 # Split out of the root Makefile (#1531), text unchanged: the native runtime self-tests and the native-core-tests aggregate.
 # The root Makefile includes it where the text used to be, so evaluation order is unchanged.
 
+# The libraries a core-only selftest links: those of the host platform, and neither SDL3 nor
+# Vulkan, which $(LIBS) names (#3603). heap-selftest, profiler-selftest, vfpu-tables-selftest,
+# vfpu-interp-selftest, watchpoints-file-selftest and dispatch-isolation-selftest call neither,
+# so they build and run on a host that has neither installed.
+NK_CORE_SELFTEST_LIBS = $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
+
 # NK_HEADLESS_SDL3=1 -- run the selftests below on a POSIX host that has no SDL3 installed (a
 # container or a cloud agent, where their results were otherwise NOT_RUN). They open no window
 # and touch no GPU or audio device; they use only SDL3's mutexes, conditions, semaphores,
@@ -24,11 +30,10 @@
 # (the public target catalog lists both); no other target, variable or flag changes. A Python
 # test covers the refusals and runs the stand-in's own selftest.
 # A target that needs a window, a GPU or audio (native-core-tests as a whole, psmf-media-selftest,
-# which links the presenter) is not in the list and still needs SDL3.
+# which links the presenter) is not in the list and still needs SDL3. The core-only selftests
+# (NK_CORE_SELFTEST_LIBS above) need no stand-in: they link no SDL3 with or without the switch.
 ifeq ($(NK_HEADLESS_SDL3),1)
-NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build heap-selftest profiler-selftest \
-                            vfpu-tables-selftest vfpu-interp-selftest watchpoints-file-selftest \
-                            dispatch-isolation-selftest-one
+NK_HEADLESS_SDL3_TARGETS := sched-selftest-one hle-thread-selftest-build
 ifneq ($(NK_TARGET_OS),posix)
 $(error NK_HEADLESS_SDL3=1 is for a POSIX host without SDL3 (this build targets $(NK_TARGET_OS)); build with the real SDL3 instead)
 endif
@@ -126,7 +131,7 @@ selftest-repeat:
 # standalone binary fails to link after the table-loader integration.
 heap-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/heap_selftest.exe \
-		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/heap_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/heap_selftest.exe
 
 native-core-tests: heap-selftest
@@ -138,7 +143,7 @@ profiler-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables $(LDFLAGS) \
 		$(LD_GC_SECTIONS) -o $(BUILD_DIR)/profiler_selftest.exe \
-		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/profiler_selftest.c src/rt/recomp.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/profiler_selftest.exe
 
 # Also covers the SR_PERF line formats, PERF_AUDIO included (#1296).
@@ -158,7 +163,7 @@ gui-present-selftest:
 # path validates against the committed assets/vfpu/ tables.
 vfpu-tables-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_tables_selftest.exe -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
-		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(LIBS)
+		tests/native/vfpu_tables_selftest.c src/rt/vfpu_tables.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/vfpu_tables_selftest.exe
 
 # strbuf-selftest — unit and adversarial tests for sr_buf_append / strbuf.h.
@@ -190,7 +195,7 @@ native-core-tests: xr-selftest
 # bare-array form. No game inputs required.
 watchpoints-file-selftest:
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/watchpoints_file_selftest.exe \
-		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(LIBS)
+		tests/native/watchpoints_file_selftest.c src/rt/watchpoints_file.c $(NK_CORE_SELFTEST_LIBS)
 	$(BUILD_DIR)/watchpoints_file_selftest.exe
 
 # ge-texture-ref-selftest — project-authored GE texture sampling reference model
@@ -519,7 +524,7 @@ atrac3p-title-accept:
 # scheduler/driver plumbing is stubbed. No game inputs or private data required.
 vfpu-interp-selftest: $(GENERIC_TITLE_CONFIG_HEADER) $(BUILD_DIR)/vfpu_overlap_diff_cases.h
 	$(CC) $(CFLAGS) -DSR_FLIGHT_RECORDER_STANDALONE -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) $(LDFLAGS) -o $(BUILD_DIR)/vfpu_interp_selftest.exe \
-		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(LIBS) -lm
+		tests/native/vfpu_interp_selftest.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/perf.c $(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/vfpu_interp_selftest.exe
 
 $(BUILD_DIR)/vfpu_overlap_diff_cases.h: tools/vfpu_overlap_diff_gen.py tools/codegen.py
@@ -728,7 +733,9 @@ native-core-tests: ge-patch-tess-selftest
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,
 # projected by ge.c's own T&L, must equal every triangle the backend received, bit for bit; the
 # same lists with no consumer must submit the same bytes; and the SR_GESCENE dump written to
-# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. No game input.
+# $(GE_SCENE_SELFTEST_DIR) must hold every record of the frame. It also holds the fixed-function
+# plan of the fragment colour stage (src/rt/gpu_fixed/ff_plan.c, #3494) to ge.c's arithmetic over
+# every input of each row of its feature map. No game input.
 GE_SCENE_SELFTEST := $(BUILD_DIR)/ge_scene_selftest$(EXE_EXT)
 GE_SCENE_SELFTEST_DIR := $(BUILD_DIR)/ge-scene-selftest
 
@@ -736,7 +743,7 @@ ge-scene-selftest: $(RT_GE_O)
 	"$(PYTHON)" -c "import pathlib, sys; d = pathlib.Path(sys.argv[1]); d.mkdir(parents=True, exist_ok=True); [p.unlink() for p in d.glob('gescene_f*.bin')]" "$(GE_SCENE_SELFTEST_DIR)"
 	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_SCENE_SELFTEST) \
 		tests/native/ge_scene_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
-		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c src/rt/gpu_fixed/ff_plan.c -lm
 	$(GE_SCENE_SELFTEST) "$(GE_SCENE_SELFTEST_DIR)"
 
 native-core-tests: ge-scene-selftest
@@ -961,23 +968,36 @@ $(BUILD_DIR)/gui_dialog_render_selftest.o: src/rt/gui.c src/rt/gpu_sdl3vk/ace_ui
 	$(CC) $(CFLAGS) -Isrc/ui -DSR_GUI_PRESENT_SELFTEST -DSR_GUI_DIALOG_RENDER_SELFTEST \
 		-ffunction-sections -fdata-sections -Wno-unused-function -Wno-unused-variable -c $< -o $@
 
-.PHONY: hle-dialog-render-selftest
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
-hle-dialog-render-selftest: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
-hle-dialog-render-selftest: $(BUILD_DIR)/gui_dialog_render_selftest.o hle-thread-selftest-build
+.PHONY: hle-dialog-render-selftest hle-dialog-render-selftest-build
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_dialog_render_selftest.exe
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_EXTRA = $(BUILD_DIR)/gui_dialog_render_selftest.o $(HLE_DIALOG_RENDER_SOURCES)
+hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
+hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
 	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
+	done; exit $$status
 
-hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
+# The dialog variant links with hle-thread-selftest-build's own rule, run as a sub-make with
+# this variant's binary, flags and extra sources once gui_dialog_render_selftest.o exists.
+# A target-specific variable cannot add a prerequisite to that shared rule, and naming the
+# object beside it left the order to make: on a clean Windows tree the link ran first (#3753).
+hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
+	$(MAKE) --no-print-directory hle-thread-selftest-build \
+		"HLE_THREAD_SELFTEST_BIN=$(HLE_THREAD_SELFTEST_BIN)" \
+		"HLE_THREAD_SELFTEST_EXTRA=$(HLE_THREAD_SELFTEST_EXTRA)" \
+		"HLE_THREAD_SELFTEST_FLAGS=$(HLE_THREAD_SELFTEST_FLAGS)"
+
+hle-thread-selftest-build: $(RT_GE_O) $(H264_SUB_OBJS) $(GENERIC_TITLE_CONFIG_HEADER) $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_memstick_layout.c src/core/nk_memstick_layout.h src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/nested_frames.c src/rt/nested_frames.h src/rt/stale_code.c src/rt/stale_code.h src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/audio_resample.c src/rt/audio_resample.h
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -DSR_HLE_THREAD_SELFTEST -DSR_CORO_LIFECYCLE_TEST -DSR_SCHED_LIVENESS_TEST -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(HLE_AOT_BOUNDARY_DEFINE) $(HLE_THREAD_SELFTEST_FLAGS) \
 		$(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_THREAD_SELFTEST_BIN) \
-		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		$(HLE_THREAD_SELFTEST_SOURCE) $(HLE_THREAD_SELFTEST_EXTRA) $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -1028,13 +1048,13 @@ hle-title-selftest:
 	$(MAKE) --no-print-directory hle-thread-compact-selftest
 
 # -Wno-unused-function: unused static helpers, mostly src/rt/hle.c; 225 warnings without it across the three hle-title-selftest configs (#735 item 9).
-hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
+hle-title-selftest-one: $(RT_GE_O) $(H264_SUB_OBJS) $(TITLE_CONFIG_TOOL) tools/title_manifest.py tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC)
 	"$(PYTHON)" $(TITLE_CONFIG_TOOL) $(HLE_TITLE_SELFTEST_CONFIG_ARG) --output $(HLE_TITLE_SELFTEST_HEADER)
 	$(CC) $(CFLAGS) -I$(HLE_TITLE_SELFTEST_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) \
 		-ffunction-sections -fdata-sections \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function \
 		$(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c $(LIBS)
@@ -1067,14 +1087,14 @@ $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER)
 #   -Wno-missing-field-initializers: intr_conformance.h IcProbe rows omit the trailing skip field on purpose.
 #   -Wno-infinite-recursion: a generated guest loop in smoke_recomp_0.c ends in a dead tail call after an unconditional branch.
 #   -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign: FFmpeg n4.4 ATRAC3/ATRAC3+ subset sources in src/rt/atrac3p; import deltas are documented there.
-$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
+$(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE_SMOKE_HEADER) $(PSP_ORACLE_SMOKE_CHUNK) $(PSP_ORACLE_SMOKE_ADAPTER) tests/native/hle_thread_selftest.c $(HLE_SRCS) $(HLE_HDRS) src/core/nk_shared_helpers.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/rt/audio_resample.c src/rt/audio_resample.h src/rt/osk_overlay.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_json.c src/core/nk_memstick_layout.c src/rt/prx_loader.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c $(PGD_BACKEND_SRC) $(RT_GE_O) $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(HLE_SELFTEST_DEFINES) $(HLE_INCLUDES) -DSR_PSP_ORACLE_SMOKE \
 		-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wno-unused-function -Wno-format-truncation -Wno-missing-field-initializers \
 		-Wno-infinite-recursion -Wno-sign-compare -Wno-unused-parameter -Wno-parentheses -Wno-pointer-sign \
 		-I"$(PSP_ORACLE_SMOKE_DIR)" $(LDFLAGS) \
 		$(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o "$(PSP_ORACLE_SMOKE_EXE)" \
-		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
+		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
 		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
@@ -1205,7 +1225,7 @@ dispatch-isolation-selftest-one: $(TITLE_CONFIG_TOOL) tools/title_manifest.py
 	$(CC) $(CFLAGS) -I$(DISPATCH_ISO_DIR) $(LDFLAGS) \
 		-o $(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe \
 		tests/native/dispatch_isolation_selftest.c src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/stale_code.c src/rt/title_config.c src/rt/vfpu_tables.c src/rt/perf.c \
-		$(LIBS) -lm
+		$(NK_CORE_SELFTEST_LIBS) -lm
 	$(BUILD_DIR)/dispatch_isolation_selftest_$(DISPATCH_ISO_CONFIG).exe
 
 # memory-watch-selftest — exercise the opt-in shared AOT/interpreter store hook
@@ -1356,7 +1376,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
 # cache, a warm run must start from it and draw the same frames, and a reject run re-opens it
-# over damaged, foreign and other-driver files and with the switch off or refused. Two cells then
+# over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
+# (#3783) then runs once more under the validation layer (`--validation`): the case finds a Vulkan
+# object left in a slot, but only the layer's count of objects left at device destroy finds an
+# image a failed allocation did not free. Two cells then
 # run alone, each in its own process: tex-evict-fail fills the texture cache and injects a failed
 # eviction drain, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
@@ -1366,8 +1389,11 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
-# final layout transition), and the 4x snapshot points leg, whose destination snapshot copies the
-# layer tracks (#3552). Those legs also turn on the layer's shader-access heuristic, without which
+# final layout transition), the 4x snapshot points leg, whose destination snapshot copies the
+# layer tracks (#3552), and submit-batch at scale 1 and with the native twin at 4x (#3559): the
+# case that batches snapshot copies and counts their barriers, where the layer also judges the
+# passes that sample a finished target and the twin's depth readback.
+# Those legs also turn on the layer's shader-access heuristic, without which
 # newer layers do not check a draw's reads through its descriptors (the sampled targets here);
 # layer 1.3.275 (Ubuntu 24.04's, which hosted CI installs) checks them by default. A machine
 # without the layer prints a SKIP line for each. The whole target runs under the layer, and fails
@@ -1386,9 +1412,19 @@ GPU_COHERENCE_RUN = @$(GPU_COHERENCE_LEG)
 
 # GPU_COHERENCE_BIN's compile flags, its link flags, and its inputs in link order; the mutant families
 # below build from the same three, so their binaries cannot drift from it.
+# The twin-refusal software-allocation leg refuses the software renderer's twin allocation by
+# wrapping calloc, as GE_PATCH_TESS_WRAP_MALLOC wraps malloc (Makefile); Apple's ld64 has no
+# --wrap, so there that leg prints a named SKIP.
+ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS :=
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS :=
+else
+GPU_COHERENCE_WRAP_CALLOC_CFLAGS := -DNK_TEST_WRAP_CALLOC
+GPU_COHERENCE_WRAP_CALLOC_LDFLAGS := -Wl,--wrap=calloc
+endif
 GPU_COHERENCE_CFLAGS = $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -ffunction-sections -fdata-sections \
-	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\"
-GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS)
+	-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(GPU_COHERENCE_WRAP_CALLOC_CFLAGS)
+GPU_COHERENCE_LDFLAGS = $(LDFLAGS) $(LD_GC_SECTIONS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS)
 GPU_COHERENCE_LINK_INPUTS = tests/native/gpu_coherence_selftest.c src/rt/ge_capture.c src/rt/ge_raster_ref.c \
 	$(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c $(SDL3VK_SRCS) $(GEGPU_SRCS)
 
@@ -1500,6 +1536,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --case submit-batch
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
 	$(GPU_COHERENCE_RUN) --dst-read interlock --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --scale 4 --case lines
@@ -1633,9 +1671,19 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
+	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
+	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events
+	$(GPU_COHERENCE_RUN) --twin-refusal startup $(BUILD_DIR)/preset-twin-startup.events
+	$(GPU_COHERENCE_RUN) --twin-refusal allocation $(BUILD_DIR)/preset-twin-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal supported $(BUILD_DIR)/preset-twin-supported.events
+	$(GPU_COHERENCE_RUN) --twin-refusal authentic $(BUILD_DIR)/preset-twin-authentic.events
+	$(GPU_COHERENCE_RUN) --twin-refusal off $(BUILD_DIR)/preset-twin-off.events
+	$(GPU_COHERENCE_RUN) --twin-refusal renderer-failed $(BUILD_DIR)/preset-twin-renderer-failed.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-allocation $(BUILD_DIR)/preset-twin-software-allocation.events
+	$(GPU_COHERENCE_RUN) --twin-refusal software-fallback $(BUILD_DIR)/preset-twin-software-fallback.events
 	@$(MAKE) --no-print-directory gpu-coherence-selftest-snapbar-mutants
 	@$(MAKE) --no-print-directory gpu-coherence-pcache-mutant
 	@$(MAKE) --no-print-directory gpu-dst-read-mutants

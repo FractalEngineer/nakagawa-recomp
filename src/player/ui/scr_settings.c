@@ -75,13 +75,12 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     return pressed;
 }
 
-/* A named level with a - and a + either side of it (Game volume, Music volume). */
-static void settings_level_row(NkUi *ui, uint32_t k, const char *name, int level, NkUiId down,
+/* A named level with a - and a + either side of it. */
+static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const char *value, NkUiId down,
                                NkUiId up, NkUiId text_id, PlayerUiSettingsOp down_op,
                                PlayerUiSettingsOp up_op, float name_width,
                                PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    char line[16];
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     NkUiId base = (NkUiId)(SET_ID_ROWS + k * 4u);
     row.align_y = NK_UI_ALIGN_CENTER;
@@ -94,11 +93,10 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, int level
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(down_op);
-        (void)snprintf(line, sizeof(line), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), level);
         cell.width = sizing_fixed(52.0f);
         cell.align_x = NK_UI_ALIGN_CENTER;
         if (nk_ui_begin_container(ui, base + 3u, &cell, NULL)) {
-            nk_ui_text_role(ui, text_id, line, NK_UI_TYPE_DATA, theme->paper);
+            nk_ui_text_role(ui, text_id, value, NK_UI_TYPE_DATA, theme->paper);
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(up_op);
@@ -244,12 +242,22 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->enhanced_library_on, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ACE);
             }
+            char count[16];
+            snprintf(count, sizeof(count), "%d", model->save_backup_keep);
+            settings_level_row(ui, 17u, NK_UI_STR(SETTINGS_SAVE_BACKUPS),
+                               model->save_backup_keep ? count : settings_on_off(false),
+                               PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN,
+                               PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
+                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
+                               PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, name_width, result);
             nk_ui_end_container(ui);
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
                              NK_UI_SPACE_2)) {
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x20u, NK_UI_STR(SETTINGS_LAUNCHER_AND_SOUND));
-            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), model->volume,
+            char volume[16];
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), model->volume);
+            settings_level_row(ui, 5u, NK_UI_STR(SETTINGS_GAME_VOLUME), volume,
                                PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, PLAYER_UI_ID_SETTINGS_VOLUME_UP,
                                SET_ID_TEXT + 0x11u, PLAYER_UI_SETTINGS_VOLUME_DOWN,
                                PLAYER_UI_SETTINGS_VOLUME_UP, name_width, result);
@@ -284,7 +292,9 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                              model->launcher_music, name_width)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
             }
-            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), model->music_volume,
+            snprintf(volume, sizeof(volume), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                     model->music_volume);
+            settings_level_row(ui, 15u, NK_UI_STR(SETTINGS_MUSIC_VOLUME), volume,
                                PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN,
                                PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, SET_ID_TEXT + 0x12u,
                                PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
@@ -3488,8 +3498,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                            of the PSP's Latin fonts, Cyrillic included (--latin-cyrillic-text
                            in mk/housekeeping.mk); the Japanese one lacks about 2,200 of the
                            PSP font's characters, all outside code page 932, and the Korean
-                           one 512, none of them Hangul. */
-                        NK_UI_STR(SETTINGS_PSP_FONTS_LEAD),
+                           one 512, none of them Hangul. A device copies the files to
+                           itself (#4031). */
+                        player_ui_host_is_pc(model->host)
+                            ? NK_UI_STR(SETTINGS_PSP_FONTS_LEAD)
+                            : NK_UI_STR(SETTINGS_PSP_FONTS_LEAD_DEVICE),
                         NK_UI_TYPE_BODY_S, theme->muted);
         if (model->font_summary != NULL && model->font_summary[0] != '\0') {
             nk_ui_text_role(ui, SET_ID_TEXT + 0xDDu, model->font_summary, NK_UI_TYPE_BODY_S,
@@ -3533,12 +3546,17 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS, NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                /* Get fonts from my PSP looks for a PSP among a PC's drives
+                   (nk_font_find_psp_folder); a device has none it can read, so
+                   there Choose font files is the way in (#4031). */
+                const bool pc = player_ui_host_is_pc(model->host);
+                if (pc && nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_PSP_FONTS,
+                                       NK_UI_STR(SETTINGS_GET_FONTS_FROM_MY_PSP),
+                                       NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_PSP_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_IMPORT_FONTS, NK_UI_STR(SETTINGS_CHOOSE_FONT_FILES),
-                                 0u)) {
+                                 pc ? 0u : NK_UI_BUTTON_PRIMARY)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_IMPORT_FONTS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),

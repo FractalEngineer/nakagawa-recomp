@@ -90,8 +90,10 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 ### Type
 
 Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Sizes are logical px; tracking is CSS letter-spacing (it follows every
-character).
+back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
+character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
+the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
 | --- | --- | --- | --- | --- |
@@ -292,7 +294,7 @@ is painted over.
 Tokens are in seconds (`NK_UI_MOTION_*`): fast 0.12 (focus, press), base 0.20 (toast, tab rule), slow 0.50 (art
 crossfade); art appears after a 0.6 s rest. The preview-music tokens (after 1.1 s, fading in over 1.0 s and out
 over 0.45 s) are reserved: the player has no preview music. The waves step at 30 Hz. Reduce motion (the setting, or
-with it on Automatic, Windows' Animation effects turned off) makes every duration a cut and holds the waves on one
+with it on Automatic, Windows' Animation effects turned off or Android's Remove animations on) makes every duration a cut and holds the waves on one
 frame. Nothing ever needs motion to be understood.
 
 The art rest: once focus has rested on a game's card for 0.6 s (`NK_UI_MOTION_ART_REST`), the player reads that
@@ -305,6 +307,13 @@ The demos (their art is the project's own drawing), the find box and Reduce moti
 The launcher's loop asks nk_ui how long it may wait for input (`nk_ui_wait_s`, `test_wait_follows_motion`): one
 display frame while something moves, until the waves' next 30 Hz step while they play, else 50 ms. It used to wait
 50 ms whenever nothing scrolled, so the waves stepped at 20 Hz.
+
+Every wake lays the frame out, but the launcher presents it only when something changed (#4027), as the pause menu
+does: when an event reached the loop (input, focus, a window, display or render-device change, a worker's result),
+when the frame's draw list differs from the one the window shows (`nk_ui_draw_list_digest`, with the window's size
+and ground colour), or once a second (`PLAYER_LAUNCHER_HEARTBEAT_MS`). A launcher left alone on a still screen
+presents one frame a second instead of one a wake (`player_launcher_present_due`, `test_player_state.c`;
+`test_idle_launcher_presents_only_its_heartbeat` in `tests/native/test_player_ui.py`).
 
 Moves and colour changes are Clay transitions: a container's `NkUiStyle.transition` names what eases (its colours,
 its box) and `transition_s` over how long, with Clay's ease-out, from its old value to its new one. A container's
@@ -528,8 +537,9 @@ package builds), then a `BODY_S` line saying it is an optional enhancement made 
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
-button). ADD TO STEAM and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
+[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
 Prompt bar: MOVE, SELECT, BACK.
@@ -577,7 +587,7 @@ from a folder you pick." One row of buttons follows, wrapping at a larger text s
 with no saves), ADD A SAVE, OPEN SAVE FOLDER (the folder the old title-page button opened) and BACK. A `BODY_S` line
 under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
-`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal) and its size in `DATA`
+`paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
@@ -595,8 +605,10 @@ save was not added") with the reason in plain words, and BACK returns to the car
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
 `<user data>/titles/<DISC_ID>/save-backups`, named `<DISC_ID>-saves-<date>-<time>.zip` with a `-before-restore`,
-`-before-add` or `-before-remove` ending for the automatic ones. Nothing is uploaded and nothing is deleted
-automatically. Prompt bar: MOVE, SELECT, BACK.
+`-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
+the number of Before play backups to keep (five by default, Off disables them). After verifying
+a new backup or finding that the save is unchanged, the player prunes older Before play
+backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
@@ -605,6 +617,26 @@ save of that name, its progress stays active and the older version goes to Kept 
 An interrupted copy can be confirmed again. Bring In leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
+
+On a ready shared stick the other actions work on the title's saves there, the units the
+ownership reader gives it (its own and the ones it shares with another game). Under the
+buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
+size and "shared with another game" when it is, then "and *n* more", and a `muted` line
+counts the saves that belong to no game in the library. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that are the
+title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+`Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
+another game uses them or they are shared. ADD A SAVE puts the save in the stick's
+`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+start with this game's ID, so it may be another game's save. Add it to the shared Memory
+Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
+or a shared one of that name is refused by name, and a save of the game's that it
+replaces goes to Kept copies. OPEN SAVE FOLDER opens the stick's `PSP/SAVEDATA`. Remove
+with saves deletes only the title's own units and says how many shared and unclaimed
+saves stayed. Each of these writes holds the stick lock and stops at once with
+`STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
+(`MOVING`), BACK UP SAVES and OPEN SAVE FOLDER use the old folder and the rest stop with
+`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
 
 ### Add to Steam (built)
 
@@ -628,6 +660,43 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Build for Android (built)
+
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+(#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
+[`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
+stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
+(EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE` and one `BODY_S` `muted` line: "Builds
+this game for the Nakagawa app on Android, here on this PC. You copy it to your phone yourself: Nakagawa sends nothing
+anywhere. If its build tools are missing, it asks before downloading them; it never downloads the Android NDK. It is
+the original game; Enhanced and Ace aren't in it." (The build tools download is BUILD PACKAGE's, behind its consent
+card, per build.) A box follows: NAKAGAWA APK
+in `LABEL_S` `muted` over the chosen APK's file name in `DATA`, or "None chosen." and what to choose. The APK chosen is
+kept for every game until the player closes. One row of buttons: CHOOSE APK (the system's file picker for `.apk`
+files; `PRIMARY` and the first focus until an APK is chosen), BUILD (`PRIMARY`, off with no APK, the first focus
+once an APK is chosen; once built, a plain BUILD AGAIN) and BACK. While another game builds, a `warning` line says so and BUILD
+is off. The dialog shows its own image's export: the export folder is per disc ID (the app keeps one package per
+game), so when another image with the same disc ID has been built since the player started, this image's dialog
+shows nothing built and a `warning` line says that building it replaces the other's. The export is not remembered
+across a restart.
+
+While it builds, BUILD is STOP BUILD (`DANGER`, never the default focus), CHOOSE APK is off, and two lines say what the
+build is doing ("Building for Android: *step* (*n* of *m* parts)") and that Back leaves the build running, which the
+card shows again when it is opened. The build never shows the PC build's card, changes the game's status or package,
+or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
+When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
+build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID PACKAGE READY in `LABEL_S`
+`ready`, the export's folder in `DATA`, how to put it on the phone (copy its `packages` and `title-input-identities`
+folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`, then choose Import and play on the game
+there), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
+
+Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
+screen: ANDROID NDK NEEDED in `TITLE`, a `BODY_S` line naming the version Nakagawa looks for where Android Studio
+installs it (the one the Gradle build pins) and that Nakagawa doesn't download it, a box with the Android Studio steps that install it, then
+CHECK AGAIN (`PRIMARY`, the first focus: it builds again) and BACK, which closes the card. Prompt bar: MOVE, SELECT,
+BACK.
 
 ### Cheats (built)
 
@@ -697,7 +766,8 @@ it under the action row while BUILD PACKAGE waits for the files, with CHECK AGAI
 ### Settings (C6)
 
 Built now (#1302): one page under the top bar with SETTINGS active, two cards of named rows: GAME (resolution, VSync,
-fullscreen, scaling and Play mode) and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
+fullscreen, scaling, Play mode and Auto save backups with - and + for Off or 1–20 backups per game)
+and LAUNCHER AND SOUND (game volume with - and +, launcher fullscreen,
 accessibility, menu sounds, controller settings, CHECK FOR UPDATES, launcher music and music volume with - and +,
 then the controller and the saves folder as captions; CHECK FOR UPDATES opens the Updates card and asks GitHub, see
 [`SETUP.md`](SETUP.md#network-use)). Under them DONE (primary: saves and returns to the Library), ONLINE AND DEVELOPER,
@@ -708,6 +778,7 @@ sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Auto
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE
 (Standard, Large or Larger: 100, 125 or 150% type, with controls and the layout's spacing kept, in any window), HIGH
 CONTRAST and REDUCE MOTION (Automatic, On or Off; Automatic follows Windows' contrast themes and Animation effects,
+and Android's Remove animations,
 read every frame, so a change there applies at once). The four buttons share one column; at a larger text size it is
 as wide as the widest label, and the sentences go under the buttons when beside it a sentence would be cut.
 PLAY MODE opens Settings > Enhanced (the play modes, docs/ENHANCEMENT_CONTRACT.md section 10). The library's global
@@ -834,6 +905,16 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
+failures name the missing compute queue or failed startup; later image-limit or allocation failures
+say affected frames used normal scaling, since another size can still work. Full 32-bit colour
+failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
+allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
+fallback) and say native colour is used; a reason this launcher does not know still says Full
+32-bit colour could not be used. When both fail, both complete messages appear as
+paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
+edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
+Authentic mode suppress a refusal note for an unrequested part.
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page) so every row fits 960 x 540. The proposed whole-Settings tabbed layout below remains a design that is not built:
 
@@ -1079,7 +1160,8 @@ wording, do not exist yet.
   and the on-screen keyboard's keys, small so that a row of cards still fits under the find box at 1280 x 720. The
   interface size (100 to 200%) scales the whole layout through the density, and the text size (100, 125 or 150%)
   scales type alone, with the layout reflowing around it.
-- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects.
+- Reduce motion holds the waves and makes transitions cuts; Automatic follows Windows' Animation effects and Android's
+  Remove animations.
 - Launcher sounds are off by default and never replace a visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.

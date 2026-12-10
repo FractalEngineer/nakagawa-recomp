@@ -782,6 +782,12 @@ static uint32_t s_stalled_signal_op = 0;
 uint32_t g_ge_signal_stack_limit = 32u;
 uint32_t g_ge_signal_handler = 0u;
 static char s_ge_signal_fault[160];
+/* SIGNAL HANDLER_SUSPEND and HANDLER_CONTINUE whose list has a signal callback: the calls the
+ * run owes, in list order, for hle_ge.c to make once the run returns (ge_take_signal_dispatches).
+ * s_ge_signal_suspended: the run stopped after the END of a dispatch it queued. */
+static GeSignalDispatch s_ge_signal_dispatch[GE_SIGNAL_DISPATCH_MAX];
+static unsigned s_ge_signal_dispatch_count;
+static int s_ge_signal_suspended;
 /* Result of the last BOUNDINGBOX, read by BJUMP (ge_bounding_box_visible). A list starts
  * with "visible", so a BJUMP before any BOUNDINGBOX falls through; the PSP's value there is
  * unmeasured. */
@@ -3630,6 +3636,12 @@ static int ge_twin_alloc(void) {
     return 1;
 }
 
+/* The host's report that this renderer could not make the twin the launch line asked for
+ * (#2150): the runtime writes the launcher's allocation refusal event; NULL reports nothing more. */
+static void (*s_twin_refused_report)(void) = NULL;
+
+void ge_set_twin_refusal_report(void (*report)(void)) { s_twin_refused_report = report; }
+
 /* The switch, read once (see above); the messages are the Vulkan twin's. */
 static int ge_twin_decide(void) {
     s_twin_mode = 0;
@@ -3664,7 +3676,10 @@ static int ge_twin_decide(void) {
     s_twin_show_authentic = cap && strcmp(cap, "authentic") == 0;
     if (!ge_twin_alloc()) {
         fprintf(stderr, "TWIN: unavailable (the software renderer could not allocate its twin): native colour\n");
-        if (key) ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+        if (key) {
+            ace_feature_unavailable(ACE_FEATURE_TWIN, "the software renderer could not allocate it");
+            if (s_twin_refused_report) s_twin_refused_report();
+        }
         return 0;
     }
     /* The selftest's failing-befores: a running twin is never confirmed (KEY_CONFIRM, the line asked
@@ -3960,21 +3975,7 @@ static int alpha_test(int a) {
     static int noatest = -1;
     if (noatest < 0) noatest = getenv("SR_NOATEST") ? 1 : 0;
     if (noatest) return 1;
-    int mask = (int)((ge.atest >> 16) & 0xFF);
-    int ref  = (int)((ge.atest >> 8) & 0xFF) & mask;
-    int av   = a & mask;
-    int pass;
-    switch (ge.atest & 7) {
-        case 0: pass = 0; break;
-        case 1: pass = 1; break;
-        case 2: pass = (av == ref); break;
-        case 3: pass = (av != ref); break;
-        case 4: pass = (av <  ref); break;
-        case 5: pass = (av <= ref); break;
-        case 6: pass = (av >  ref); break;
-        case 7: pass = (av >= ref); break;
-        default: pass = 1;
-    }
+    int pass = ge_alpha_test_compare(ge.atest, a);
     if (!pass) s_stat.afail++;
     return pass;
 }
@@ -4004,8 +4005,6 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
     int dbg_ta = -1;
     if (ge.tex_enable && !ge.clear && ge.tex_addr) {
         int tr, tg, tb, ta;
-        int rgba = (ge.tex_func & 0x100) != 0;
-        int dbl  = (ge.tex_func & 0x10000) != 0;
         /* With mip levels off the footprint picks the minification or magnification filter,
          * as before they were modelled. With them on, the level of detail picks it, as in
          * GL and Vulkan (above 0: minified), so a bias or a constant level moves the choice
@@ -4020,29 +4019,10 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
         }
         sample_tex_f(u, fv, minifying, level, frac, &tr, &tg, &tb, &ta);
         dbg_ta = ta;
-        switch (ge.tex_func & 7) {
-            case 1: /* decal */
-                if (rgba) {
-                    int inva=255-ta, div=dbl?128:256;
-                    r=((vr+1)*inva+(tr+1)*ta)/div; g=((vg+1)*inva+(tg+1)*ta)/div; b=((vb+1)*inva+(tb+1)*ta)/div;
-                } else { r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; }
-                a=va; break;
-            case 2: { /* blend */
-                int er=ge.tex_env&0xFF, eg=(ge.tex_env>>8)&0xFF, eb=(ge.tex_env>>16)&0xFF, div=dbl?128:256;
-                r=((255-tr)*vr+tr*er+255)/div; g=((255-tg)*vg+tg*eg+255)/div; b=((255-tb)*vb+tb*eb+255)/div;
-                a=rgba?((va+1)*ta/256):va; break;
-            }
-            case 3: /* replace */
-                r=dbl?tr*2:tr; g=dbl?tg*2:tg; b=dbl?tb*2:tb; a=rgba?ta:va; break;
-            case 4: case 5: case 6: case 7: /* add */
-                r=vr+tr; g=vg+tg; b=vb+tb;
-                if (dbl){r*=2;g*=2;b*=2;}
-                a=rgba?((va+1)*ta/256):va; break;
-            case 0: default: /* modulate */
-                r=(vr+1)*(dbl?tr*2:tr)/256; g=(vg+1)*(dbl?tg*2:tg)/256; b=(vb+1)*(dbl?tb*2:tb)/256;
-                a=rgba?((va+1)*ta/256):va; break;
-        }
-        r=clamp8(r); g=clamp8(g); b=clamp8(b); a=clamp8(a);
+        const int vc[4] = { vr, vg, vb, va }, tc[4] = { tr, tg, tb, ta };
+        int fc[4];
+        ge_tex_func_apply(ge.tex_func, ge.tex_env, vc, tc, fc);
+        r = fc[0]; g = fc[1]; b = fc[2]; a = fc[3];
     } else { r=vr; g=vg; b=vb; a=va; }
     if (!ge.clear) {
         if (!alpha_test(a)) {
@@ -4098,9 +4078,9 @@ static int shade(float u, float fv, float rho2, int auto16, float q, int fog,
              * ((c + 1) F + (fog + 1)(255 - F)) / 256 truncated (PSP-GE-RASTER-001 fog-*). */
             int fr=(int)(ge.fog_color&0xFF), fg=(int)((ge.fog_color>>8)&0xFF), fb=(int)((ge.fog_color>>16)&0xFF);
             int f = fog > 255 ? 255 : fog;
-            r = ((r + 1) * f + (fr + 1) * (255 - f)) >> 8;
-            g = ((g + 1) * f + (fg + 1) * (255 - f)) >> 8;
-            b = ((b + 1) * f + (fb + 1) * (255 - f)) >> 8;
+            r = ge_fog_mix(r, fr, f);
+            g = ge_fog_mix(g, fg, f);
+            b = ge_fog_mix(b, fb, f);
         }
         /* Fog precedes the color test on the PSP fragment pipeline. */
         if (!color_test(r,g,b)) return 0;
@@ -6990,7 +6970,7 @@ static void tnl_decline(int why) {
     s_tnl_window.why[why]++;
 }
 
-static int tnl_enabled(void) {
+int ge_tnl_enabled(void) {
     if (s_tnl_on < 0) {
         const char *on = getenv("SR_GPU_TNL");
         s_tnl_on = on && strcmp(on, "1") == 0;
@@ -7165,7 +7145,7 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                            int idxfmt) {
     /* Fill's wings (wide_tri) need ge.c's own screen-space triangles, and a motion tap needs
      * its clip positions. */
-    if (!s_gpu || !s_gpu->tnl_prim || !tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
+    if (!s_gpu || !s_gpu->tnl_prim || !ge_tnl_enabled() || count < 3 || s_wide_d || s_motion_tap) return 0;
     int why = tnl_state_why(type, vf);
     if (why >= 0) { tnl_decline(why); return 0; }
     uint32_t ntri = (uint32_t)ge_time_prim_count(type, count);
@@ -8807,11 +8787,11 @@ static int ge_transfer_rect(uint32_t base, uint32_t x, uint32_t y, uint32_t stri
  * store to its guest address uses. That mapping is the CPU view PSP-VRAM-MIRROR-001 measured on a
  * PSP-3000, which the texture decode already applies to GE reads through these views (#1049).
  * PSP-MEMEDGE-001 (captured, not acceptance-eligible) saw a DMA source read past 0x04200000
- * complete, neither refused nor cut short; its counts of changed bytes cannot tell a read through
- * the mirror from a wrap to 0x04000000, and it measured no write past an edge. So a tail past
- * 0x04200000 landing at offset ^ 0x2040 rather than wrapping, and any write there, is the
- * project's model from the CPU mapping, unmeasured for the GE (#3578). A row is at most 1024
- * pixels of 4 bytes. */
+ * complete, neither refused nor cut short. PSP-GE-XFER-MIRROR-001 (#3578) measured the GE's own
+ * transfers on a PSP-3000: 32-bit rectangles through the 0x04200000 and 0x04600000 views, and ones
+ * crossing 0x04200000 or 0x04400000, read and wrote every word at the CPU place of its guest
+ * address, with nothing wrapped to 0x04000000, in both directions. A row is at most 1024 pixels
+ * of 4 bytes. */
 static int ge_transfer_row_any_view(uint32_t dofs, uint32_t so, uint32_t bytes) {
     uint8_t row[1024u * 4u];
     if (bytes > sizeof row || !sr_guest_copy_in(row, so, bytes)) return 0;
@@ -9315,6 +9295,16 @@ int ge_take_signal_fault(char *detail, size_t size) {
     return 1;
 }
 
+unsigned ge_take_signal_dispatches(GeSignalDispatch *out, unsigned max, int *suspended) {
+    unsigned n = s_ge_signal_dispatch_count;
+    if (n > max) n = max;
+    for (unsigned i = 0; i < n; i++) out[i] = s_ge_signal_dispatch[i];
+    if (suspended) *suspended = s_ge_signal_suspended;
+    s_ge_signal_dispatch_count = 0u;
+    s_ge_signal_suspended = 0;
+    return n;
+}
+
 static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why) {
     snprintf(s_ge_signal_fault, sizeof(s_ge_signal_fault),
              "GE SIGNAL %s at 0x%08" PRIx32 ": %s", name, signal_pc, why);
@@ -9327,14 +9317,21 @@ static int ge_signal_fail(const char *name, uint32_t signal_pc, const char *why)
  * list's stack full and a RET with it empty return -1 with the fault recorded: the GE
  * driver reports each, and stops the game on an SDK 2.00 or later title, so the list stops
  * at the SIGNAL. The handler behaviours HANDLER_SUSPEND and HANDLER_CONTINUE (0x01, 0x02)
- * call the list's signal callback (g_ge_signal_handler), which is not modelled, so with one
- * they return -1 with a named fault: running on would skip the callback a title may wait
- * on. With none they return 0 after a once-per-behaviour note and the list runs on after the
- * END, as PSP-GE-SIGNAL-001 b01-nocb and b02-nocb (CAPTURED, not accepted) showed both
- * completing without a sceGeContinue. Every other behaviour also returns -1 with a named
- * fault: HANDLER_PAUSE (0x03) parks the list until sceGeContinue, with or without a handler
- * (b03-nocb), which is not modelled, and the undefined 0x00 and 0x04 left the GE busy in
- * the same capture. */
+ * call the list's signal callback (g_ge_signal_handler). With one, the call is queued for the
+ * caller (ge_take_signal_dispatches) with the SIGNAL's 16-bit argument and the address after
+ * the END. HANDLER_SUSPEND returns 2: the run stops at the word after the END, so the list
+ * waits there while the handler runs and resumes after it returns (PSP-GE-SIGNAL-001 b01,
+ * CAPTURED, not accepted: only the marker before the SIGNAL had run when the handler ran).
+ * HANDLER_CONTINUE returns 0 and the list runs on; its handler runs when the run returns, before
+ * the list's finish callback (b02 and b02-block, CAPTURED: the marker after the SIGNAL had run
+ * at the handler's entry, and the finish callback came after the handler returned; PSP-GE-
+ * TIMING-001 c4, MEASURED: the list continues). A CONTINUE that fills the queue returns 2 as
+ * well, a bound of this runtime's. With no signal callback they return 0 after a
+ * once-per-behaviour note and the list runs on after the END, as PSP-GE-SIGNAL-001 b01-nocb
+ * and b02-nocb (CAPTURED, not accepted) showed both completing without a sceGeContinue. Every
+ * other behaviour returns -1 with a named fault: HANDLER_PAUSE (0x03) parks the list until
+ * sceGeContinue, with or without a handler (b03-nocb), which is not modelled, and the
+ * undefined 0x00 and 0x04 left the GE busy in the same capture. */
 static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, uint32_t *next) {
     static const char *const names[] = {"JUMP", "CALL", "RET", "RJUMP", "RCALL", "OJUMP", "OCALL"};
     static const char *const handlers[] = {"HANDLER_SUSPEND", "HANDLER_CONTINUE", "HANDLER_PAUSE"};
@@ -9342,6 +9339,19 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
     const uint32_t signal_pc = addr - 8u;
     if (behavior < 0x10u || behavior > 0x16u) {
         const int handler = behavior >= 0x01u && behavior <= 0x03u;
+        if (behavior != 0x03u && handler && g_ge_signal_handler != 0u) {
+            if (s_ge_signal_dispatch_count >= GE_SIGNAL_DISPATCH_MAX)   /* never: a full queue stops */
+                return ge_signal_fail(handlers[behavior - 1u], signal_pc, "signal dispatch queue full");
+            GeSignalDispatch *d = &s_ge_signal_dispatch[s_ge_signal_dispatch_count++];
+            d->id = signal_op & 0xFFFFu;
+            d->behaviour = behavior;
+            d->after_end = addr;
+            if (behavior == 0x01u || s_ge_signal_dispatch_count == GE_SIGNAL_DISPATCH_MAX) {
+                s_ge_signal_suspended = 1;
+                return 2;
+            }
+            return 0;
+        }
         if (behavior != 0x03u && handler && g_ge_signal_handler == 0u) {
             static unsigned char reported[3];
             if (!reported[behavior]) {
@@ -9355,8 +9365,7 @@ static int ge_signal_end(uint32_t signal_op, uint32_t end_data, uint32_t addr, u
         char other[24];
         snprintf(other, sizeof other, "behaviour 0x%02x", behavior);
         const char *why = !handler ? "this SIGNAL behaviour is not modelled"
-                          : behavior == 0x03u ? "the pause until sceGeContinue is not modelled"
-                                              : "signal handler dispatch is not modelled";
+                                   : "the pause until sceGeContinue is not modelled";
         return ge_signal_fail(handler ? handlers[behavior - 1u] : other, signal_pc, why);
     }
     const char *name = names[behavior - 0x10u];
@@ -9619,6 +9628,8 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
         s_hw_floor = 0;
         s_stalled_signal = 0;
         s_ge_signal_fault[0] = '\0';
+        s_ge_signal_dispatch_count = 0u;
+        s_ge_signal_suspended = 0;
         s_bbox_visible = 1;
         s_list_sig = 0;
         s_list_prims = 0;
@@ -9761,6 +9772,10 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                     if (flow < 0) {                  /* stop at the SIGNAL: a named fault */
                         ge_run_close(sig, prims);
                         return addr - 8u;
+                    }
+                    if (flow == 2) {                 /* a handler call first: stop after the END */
+                        ge_run_close(sig, prims);
+                        return addr;
                     }
                     if (flow > 0) addr = signal_next;
                     break;
